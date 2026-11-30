@@ -9,7 +9,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const storage = context.storageUri ?? context.globalStorageUri;
     const store = new ChatStore(path.join(storage.fsPath, "chats"));
     await store.load();
-    const runtime = new AgyRuntime(path.join(context.globalStorageUri.fsPath, "runtime"), (line) => output.appendLine(line));
+    const runtime = new AgyRuntime((line) => output.appendLine(line));
     const controller = new ChatController(context, output, store, runtime);
     const provider: vscode.WebviewViewProvider = {
         resolveWebviewView(webviewView) {
@@ -30,13 +30,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const targets = Array.isArray(uris) && uris.length ? uris : uri ? [uri] : [];
             return controller.addPaths(targets);
         }),
-        vscode.commands.registerCommand("magy.installRuntime", () => controller.installRuntime()),
+        vscode.commands.registerCommand("magy.checkRuntime", () => controller.checkRuntime()),
         vscode.commands.registerCommand("magy.login", () => controller.loginGoogle()),
         vscode.commands.registerCommand("magy.logout", () => controller.logout()),
         vscode.commands.registerCommand("magy.exportChat", () => controller.exportChat()),
         vscode.commands.registerCommand("magy.setApiKey", () => controller.setApiKey()),
         vscode.commands.registerCommand("magy.toggleSkipPermissions", () => controller.toggleSkipPermissions()),
         vscode.commands.registerCommand("magy.openSettings", () => controller.toggleSettings()),
+        vscode.commands.registerCommand("magy.manageExtensions", () => controller.toggleExtensions()),
         vscode.commands.registerCommand("magy.showUsage", () => controller.toggleUsage()),
         vscode.commands.registerCommand("magy.moveView", async () => {
             await vscode.commands.executeCommand("magy.chat.focus");
@@ -52,6 +53,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
         }),
         vscode.workspace.onDidChangeWorkspaceFolders(() => controller.onWorkspaceFoldersChanged()),
+        vscode.workspace.onDidSaveTextDocument((doc) => controller.onExtensionConfigFileSaved(doc.uri.fsPath)),
     );
 }
 

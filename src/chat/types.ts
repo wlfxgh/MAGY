@@ -28,6 +28,15 @@ export interface TokenUsage {
     totalTokens: number;
 }
 
+export interface TokenCostBreakdown {
+    inputCostUsd: number;
+    cachedReadCostUsd: number;
+    cachedWriteCostUsd: number;
+    outputCostUsd: number;
+    totalCostUsd: number;
+    savedCostUsd: number;
+}
+
 export interface ChatTokenStats {
     contextUsed: number;
     contextSize: number;
@@ -35,6 +44,78 @@ export interface ChatTokenStats {
     lastTurn?: TokenUsage;
     turns: number;
     updatedAt?: number;
+    modelId?: string;
+    modelName?: string;
+    totalCostUsd?: number;
+    lastTurnCostUsd?: number;
+    savedCostUsd?: number;
+    costBreakdown?: TokenCostBreakdown;
+}
+
+export type ExtensionScope = "global" | "workspace";
+
+export type McpTransport = "stdio" | "http";
+
+export interface McpServerView {
+    id: string;
+    name: string;
+    scope: ExtensionScope;
+    transport: McpTransport;
+    enabled: boolean;
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    url?: string;
+    headers?: Record<string, string>;
+    configPath: string;
+}
+
+export interface McpServerInput {
+    originalName?: string;
+    name: string;
+    scope: ExtensionScope;
+    transport: McpTransport;
+    enabled?: boolean;
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    url?: string;
+    headers?: Record<string, string>;
+}
+
+export interface SkillView {
+    id: string;
+    name: string;
+    description: string;
+    scope: "workspace" | "global" | "builtin" | "custom";
+    sourceLabel: string;
+    enabled: boolean;
+    editable: boolean;
+    toggleable: boolean;
+    filePath: string;
+    dirPath: string;
+    sizeBytes?: number;
+    extras?: string[];
+}
+
+export interface SkillInput {
+    originalId?: string;
+    name: string;
+    description: string;
+    content: string;
+    scope: ExtensionScope;
+}
+
+export interface ExtensionsStateView {
+    loading: boolean;
+    hasWorkspace: boolean;
+    globalMcpPath: string;
+    workspaceMcpPath?: string;
+    globalSkillsDir: string;
+    workspaceSkillsDir?: string;
+    mcpServers: McpServerView[];
+    skills: SkillView[];
+    error?: string;
 }
 
 export interface AccountTierView {
@@ -217,6 +298,7 @@ export interface ViewState {
     settings?: SettingsView;
     tokenStats?: ChatTokenStats;
     quota: QuotaStateView;
+    extensions?: ExtensionsStateView;
 }
 
 export interface SettingsPatch {
@@ -235,11 +317,15 @@ export type HostMessage =
     | { type: "status"; state: ViewState }
     | { type: "toggleHistory" }
     | { type: "toggleSettings" }
-    | { type: "toggleUsage"; open?: boolean };
+    | { type: "toggleUsage"; open?: boolean }
+    | { type: "toggleExtensions"; tab?: "mcp" | "skills"; open?: boolean }
+    | { type: "skillDetail"; id: string; name: string; description: string; content: string; scope: ExtensionScope }
+    | { type: "extensionActionResult"; ok: boolean; kind: "mcp" | "skill"; message?: string };
 
 export type WebviewMessage =
     | { type: "ready" }
     | { type: "send"; text: string }
+    | { type: "compactChat" }
     | { type: "removeAttachment"; id: string }
     | { type: "cancel" }
     | { type: "newChat" }
@@ -258,12 +344,23 @@ export type WebviewMessage =
     | { type: "setApiKey" }
     | { type: "openIdeSettings" }
     | { type: "retry" }
-    | { type: "install" }
-    | { type: "startSetup"; proxy?: string }
+    | { type: "checkRuntime" }
+    | { type: "startSetup"; binaryPath?: string; proxy?: string }
     | { type: "moveView" }
     | { type: "showLog" }
     | { type: "refreshQuota"; force?: boolean }
     | { type: "openLink"; href: string | null }
     | { type: "openFile"; path: string; line?: number }
     | { type: "revealPath"; path: string }
-    | { type: "addDroppedPaths"; items: string[] };
+    | { type: "addDroppedPaths"; items: string[] }
+    | { type: "refreshExtensions" }
+    | { type: "saveMcpServer"; server: McpServerInput }
+    | { type: "toggleMcpServer"; scope: ExtensionScope; name: string; enabled: boolean }
+    | { type: "deleteMcpServer"; scope: ExtensionScope; name: string }
+    | { type: "openMcpConfig"; scope: ExtensionScope }
+    | { type: "saveSkill"; skill: SkillInput }
+    | { type: "loadSkillDetail"; id: string }
+    | { type: "toggleSkill"; id: string; enabled: boolean }
+    | { type: "deleteSkill"; id: string }
+    | { type: "openSkillFile"; filePath: string }
+    | { type: "openSkillsConfig"; scope: ExtensionScope };

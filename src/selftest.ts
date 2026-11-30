@@ -7,9 +7,37 @@ import { isAuthError, RpcError } from "./acp/connection";
 import { FrameDecoder } from "./acp/framer";
 import { flattenOptions, mergeTokenUsage, readAntigravityTier, readPromptUsage } from "./acp/content";
 import { buildElicitationResponse, parseElicitationRequest } from "./acp/elicitation";
-import { createAbortError, downloadVerified, fetchManifest, isAbortError } from "./agent/download";
-import { AgyRuntime, compareVersions } from "./agent/runtime";
+import {
+    ClientTools,
+    DEFAULT_READ_LINE_LIMIT,
+    DEFAULT_TERMINAL_OUTPUT_BYTES,
+    MAX_READ_CHARS,
+    MAX_READ_LINE_LIMIT,
+    MAX_TERMINAL_OUTPUT_BYTES,
+    readTextFileSlice,
+    resolveTerminalOutputLimit,
+} from "./acp/tools";
+import {
+    buildSkillMarkdown,
+    deleteMcpServer,
+    deleteSkill,
+    discoverSkills,
+    loadExtensionsState,
+    loadWorkspaceAcpMcpServers,
+    normalizeSkillName,
+    parseSkillMarkdown,
+    readSkillDetail,
+    saveMcpServer,
+    saveSkill,
+    toggleMcpServer,
+    toggleSkill,
+} from "./agent/extensions";
+import { AgyRuntime, compareVersions, createAbortError, isAbortError } from "./agent/runtime";
 import { formatChatAsJson, formatChatAsMarkdown, sanitizeExportFileName } from "./chat/export";
+import { computeCacheMetrics, estimateTokenCost, formatHitRate, formatUsd, resolveCompactMilestone, resolveModelPricing } from "./chat/pricing";
+import { applyContextUsage, applyTurnUsage, ensureChatTokenStats } from "./chat/tokenStats";
+import { formatToolSummary, toDisplayPath } from "./chat/toolFormat";
+import type { ChatRecord } from "./chat/types";
 import { parseCreditsCommandOutput, parseUsageCommandOutput } from "./agent/quota";
 import { displayLineRange, formatAttachedPrompt } from "./chat/prompt";
 import { ChatStore } from "./chat/store";
@@ -580,46 +608,73 @@ test("isAuthError distinguishes real authentication errors from transport/timeou
     assert.equal(isAuthError(new RpcError(-32603, "internal error")), false);
 });
 
-test("download abort helpers and pre-aborted signals cancel immediately", async () => {
+test("abort helpers and AgyRuntime resolve system PATH, fallback dirs, and custom binaryPath cleanly", async () => {
     assert.equal(isAbortError(createAbortError()), true);
     assert.equal(isAbortError(new Error("other")), false);
     assert.equal(normalizeProxy("socks5://127.0.0.1:1080"), "socks5://127.0.0.1:1080");
     assert.equal(normalizeProxy("127.0.0.1:10000"), "http://127.0.0.1:10000");
 
-    const controller = new AbortController();
-    controller.abort();
-    await assert.rejects(
-        () => fetchManifest({ signal: controller.signal }),
-        (error: unknown) => isAbortError(error),
-    );
-    await assert.rejects(
-        () => downloadVerified("https://example.com/agy.tar.gz", path.join(os.tmpdir(), "magy-unused.bin"), "00", { signal: controller.signal }),
-        (error: unknown) => isAbortError(error),
-    );
-});
-
-test("AgyRuntime.inspectInstalled detects missing and installed binaries accurately", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-rt-"));
     try {
-        const runtime = new AgyRuntime(root, () => undefined);
-        assert.equal(await runtime.inspectInstalled(), undefined);
-        assert.equal(await runtime.inspectInstalled(path.join(root, "missing.exe")), undefined);
+        const emptyHome = path.join(root, "empty-home");
+        const emptyLocalAppData = path.join(root, "empty-local");
+        fs.mkdirSync(emptyHome, { recursive: true });
+        fs.mkdirSync(emptyLocalAppData, { recursive: true });
 
-        const binDir = path.join(root, "bin");
+        const missingRuntime = new AgyRuntime(() => undefined, {
+            platform: "win32",
+            homeDir: emptyHome,
+            env: { PATH: "", LOCALAPPDATA: emptyLocalAppData },
+            probeVersion: false,
+        });
+        assert.equal(await missingRuntime.inspectInstalled(), undefined);
+        assert.equal(await missingRuntime.inspectInstalled(path.join(root, "missing.exe")), undefined);
+        await assert.rejects(() => missingRuntime.ensure(), /未在系统 PATH/);
+
+        const controller = new AbortController();
+        controller.abort();
+        await assert.rejects(
+            () => missingRuntime.ensure({ signal: controller.signal }),
+            (error: unknown) => isAbortError(error),
+        );
+
+        // PATH resolution prefers .exe over .cmd on Windows
+        const pathDir = path.join(root, "path-bin");
+        fs.mkdirSync(pathDir, { recursive: true });
+        const cmdPath = path.join(pathDir, "agy.cmd");
+        const exePath = path.join(pathDir, "agy.exe");
+        fs.writeFileSync(cmdPath, "@echo off\r\n", "utf8");
+        fs.writeFileSync(exePath, "stub", "utf8");
+        const winPathRuntime = new AgyRuntime(() => undefined, {
+            platform: "win32",
+            homeDir: emptyHome,
+            env: { PATH: pathDir, PATHEXT: ".CMD;.EXE", LOCALAPPDATA: emptyLocalAppData },
+            probeVersion: false,
+        });
+        assert.deepEqual(await winPathRuntime.inspectInstalled(), {
+            binary: path.resolve(exePath),
+            version: "系统",
+            source: "system",
+        });
+
+        // Standard system install dir (%LOCALAPPDATA%\agy\bin\agy.exe)
+        const binDir = path.join(emptyLocalAppData, "agy", "bin");
         fs.mkdirSync(binDir, { recursive: true });
-        const binPath = path.join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
-        fs.writeFileSync(binPath, "stub", "utf8");
-        fs.writeFileSync(path.join(root, "VERSION"), "1.5.18\n", "utf8");
+        const binExe = path.join(binDir, "agy.exe");
+        fs.writeFileSync(binExe, "real", "utf8");
+        assert.deepEqual(await missingRuntime.inspectInstalled(), {
+            binary: path.resolve(binExe),
+            version: "系统",
+            source: "system",
+        });
 
-        const detected = await runtime.inspectInstalled();
-        assert.deepEqual(detected, { binary: binPath, version: "1.5.18", managed: true });
-
-        const customPath = path.join(root, "custom-agy");
+        // Custom binaryPath takes precedence and is kept as-is
+        const customPath = path.join(root, "custom-agy.exe");
         fs.writeFileSync(customPath, "custom", "utf8");
-        assert.deepEqual(await runtime.inspectInstalled(customPath), {
-            binary: customPath,
+        assert.deepEqual(await missingRuntime.inspectInstalled(customPath), {
+            binary: path.resolve(customPath),
             version: "自定义",
-            managed: false,
+            source: "custom",
         });
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
@@ -684,4 +739,322 @@ test("chat export formats Markdown, JSON, and safe filenames cleanly", () => {
     assert.equal(json.version, 1);
     assert.equal(json.chat.title, "重构登录状态");
     assert.equal(json.chat.messages.length, 4);
+});
+
+test("pricing and cache metrics compute hit rate, cost and savings accurately across conventions", () => {
+    // Real agy acp additive reporting: totalTokens == inputTokens + cachedReadTokens + outputTokens
+    const agyUsage = {
+        inputTokens: 229517,
+        outputTokens: 10884,
+        cachedReadTokens: 941796,
+        cachedWriteTokens: 0,
+        thoughtTokens: 5409,
+        totalTokens: 1182197,
+    };
+    const agyMetrics = computeCacheMetrics(agyUsage);
+    assert.equal(agyMetrics.uncachedInputTokens, 229517);
+    assert.equal(agyMetrics.totalInputTokens, 1171313);
+    assert.equal(agyMetrics.billableOutputTokens, 10884);
+    assert.ok(Math.abs(agyMetrics.cacheHitRate - 941796 / 1171313) < 1e-6);
+
+    const hydrogenEst = estimateTokenCost(agyUsage, "Gemini 4 Hydrogen (XHigh)", 276229);
+    assert.equal(hydrogenEst.pricing.id, "gemini-4-hydrogen");
+    assert.equal(hydrogenEst.pricing.matched, true);
+    // 229517/1e6*1.5 + 941796/1e6*0.075 + 10884/1e6*7.5 = 0.3442755 + 0.0706347 + 0.08163 = 0.4965402
+    assert.ok(Math.abs(hydrogenEst.breakdown.totalCostUsd - 0.4965402) < 1e-6);
+    assert.ok(Math.abs(hydrogenEst.breakdown.savedCostUsd - 1.3420593) < 1e-6);
+
+    // Inclusive Gemini usageMetadata style: totalTokens == inputTokens + outputTokens
+    const inclusiveUsage = {
+        inputTokens: 10787,
+        outputTokens: 22,
+        cachedReadTokens: 1200,
+        cachedWriteTokens: 0,
+        thoughtTokens: 20,
+        totalTokens: 10809,
+    };
+    const incMetrics = computeCacheMetrics(inclusiveUsage);
+    assert.equal(incMetrics.uncachedInputTokens, 9587);
+    assert.equal(incMetrics.totalInputTokens, 10787);
+    assert.ok(Math.abs(incMetrics.cacheHitRate - 1200 / 10787) < 1e-6);
+
+    // Model matching & long-context pricing
+    assert.equal(resolveModelPricing("claude-opus-5-5-high").id, "claude-opus-5.5");
+    assert.equal(resolveModelPricing("Gemini 3.8 Flash (Low)").id, "gemini-3.8-flash");
+    assert.equal(resolveModelPricing("MODEL_PLACEHOLDER_M999").matched, false);
+
+    const longPro = estimateTokenCost(
+        { inputTokens: 250_000, outputTokens: 10_000, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 260_000 },
+        "Gemini 3.1 Pro",
+        250_000,
+    );
+    // >200k tier: $4/1M input + $18/1M output = $1.00 + $0.18 = $1.18
+    assert.ok(Math.abs(longPro.breakdown.totalCostUsd - 1.18) < 1e-6);
+
+    assert.equal(formatUsd(0), "$0.00");
+    assert.equal(formatUsd(0.00005), "<$0.0001");
+    assert.equal(formatUsd(0.0042), "$0.0042");
+    assert.equal(formatUsd(0.4966), "$0.497");
+    assert.equal(formatUsd(1.342), "$1.34");
+    assert.equal(formatHitRate(0.80405), "80.4%");
+    assert.equal(formatHitRate(1), "100%");
+
+    const exported = formatChatAsMarkdown({
+        id: "c-cost",
+        title: "缓存成本测试",
+        createdAt: 1700000000000,
+        updatedAt: 1700000005000,
+        needsContext: false,
+        tokenStats: {
+            contextUsed: 276229,
+            contextSize: 1048576,
+            total: agyUsage,
+            turns: 1,
+            modelName: "Gemini 4 Hydrogen (XHigh)",
+            totalCostUsd: hydrogenEst.breakdown.totalCostUsd,
+        },
+        messages: [{ id: "m1", role: "assistant", text: "ok" }],
+    });
+    assert.match(exported, /缓存命中 80\.4%/);
+    assert.match(exported, /API 估算 \$0\.497/);
+});
+
+test("MCP and Skill manager supports global/workspace CRUD, toggling, ACP payload and builtin protection", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-ext-"));
+    const homeDir = path.join(root, "home");
+    const wsDir = path.join(root, "workspace");
+    const customDir = path.join(root, "shared-skills", "team-helper");
+    const builtinDir = path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills", "core-builtin");
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.mkdirSync(builtinDir, { recursive: true });
+
+    try {
+        const paths = { homeDir, workspaceRoots: [wsDir] };
+
+        // 1. MCP global HTTP + workspace stdio CRUD
+        await saveMcpServer({
+            scope: "global",
+            name: "remote-api",
+            transport: "http",
+            url: "https://mcp.example.com/mcp",
+            headers: { Authorization: "Bearer secret" },
+            enabled: true,
+        }, paths);
+
+        await saveMcpServer({
+            scope: "workspace",
+            name: "local-db",
+            transport: "stdio",
+            command: "npx",
+            args: ["-y", "db-mcp", "--readonly"],
+            env: { DB_HOST: "127.0.0.1" },
+            enabled: true,
+        }, paths);
+
+        await saveMcpServer({
+            scope: "workspace",
+            name: "disabled-tool",
+            transport: "stdio",
+            command: "node",
+            args: ["tool.js"],
+            enabled: false,
+        }, paths);
+
+        let acpServers = await loadWorkspaceAcpMcpServers(paths);
+        assert.equal(acpServers.length, 1);
+        assert.deepEqual(acpServers[0], {
+            name: "local-db",
+            command: "npx",
+            args: ["-y", "db-mcp", "--readonly"],
+            env: [{ name: "DB_HOST", value: "127.0.0.1" }],
+        });
+
+        await toggleMcpServer("workspace", "local-db", false, paths);
+        acpServers = await loadWorkspaceAcpMcpServers(paths);
+        assert.equal(acpServers.length, 0);
+
+        await saveMcpServer({
+            originalName: "local-db",
+            scope: "workspace",
+            name: "local-db-v2",
+            transport: "stdio",
+            command: "uvx",
+            args: ["db-mcp"],
+            enabled: true,
+        }, paths);
+        acpServers = await loadWorkspaceAcpMcpServers(paths);
+        assert.equal(acpServers.length, 1);
+        assert.equal(acpServers[0].name, "local-db-v2");
+
+        await deleteMcpServer("workspace", "disabled-tool", paths);
+
+        // 2. Skill YAML parsing, creation, toggling, custom skills.json & builtin protection
+        assert.equal(normalizeSkillName("  My_Code Reviewer! "), "my-code-reviewer");
+        const sampleMd = buildSkillMarkdown("code-reviewer", "Review PRs: check bugs & tests.", "# Steps\n\n1. Inspect diff.");
+        const parsedMd = parseSkillMarkdown(sampleMd);
+        assert.equal(parsedMd.name, "code-reviewer");
+        assert.equal(parsedMd.description, "Review PRs: check bugs & tests.");
+        assert.match(parsedMd.body, /1\. Inspect diff\./);
+
+        fs.writeFileSync(
+            path.join(customDir, "SKILL.md"),
+            "---\nname: team-helper\ndescription: >-\n  Multi-line shared\n  team skill.\n---\n\n# Team\n",
+            "utf8",
+        );
+        fs.mkdirSync(path.join(wsDir, ".agents"), { recursive: true });
+        fs.writeFileSync(
+            path.join(wsDir, ".agents", "skills.json"),
+            JSON.stringify({ entries: [{ path: path.relative(wsDir, path.join(root, "shared-skills")) }] }),
+            "utf8",
+        );
+        fs.writeFileSync(
+            path.join(builtinDir, "SKILL.md"),
+            "---\nname: core-builtin\ndescription: Built-in skill.\n---\n\n# Core\n",
+            "utf8",
+        );
+
+        const createdWs = await saveSkill({
+            scope: "workspace",
+            name: "api_checker",
+            description: "Validate OpenAPI specs.",
+            content: "# API Checker\n\nRun checks.",
+        }, paths);
+        assert.equal(createdWs.name, "api-checker");
+        assert.equal(createdWs.scope, "workspace");
+
+        const createdGlobal = await saveSkill({
+            scope: "global",
+            name: "notes-helper",
+            description: "Format release notes.",
+            content: "# Notes\n\nSummarize commits.",
+        }, paths);
+        assert.equal(createdGlobal.scope, "global");
+
+        await toggleSkill(createdWs.id, false, paths);
+        const state = await loadExtensionsState(paths);
+        assert.equal(state.mcpServers.length, 2);
+        const disabledSkill = state.skills.find((s) => s.name === "api-checker");
+        assert.equal(disabledSkill?.enabled, false);
+        assert.ok((disabledSkill?.sizeBytes ?? 0) > 0);
+        assert.ok(state.skills.some((s) => s.name === "team-helper" && s.scope === "custom"));
+        const builtinSkill = state.skills.find((s) => s.name === "core-builtin" && s.scope === "builtin");
+        assert.ok(builtinSkill);
+
+        const detail = await readSkillDetail(createdGlobal.id, paths);
+        assert.equal(detail.name, "notes-helper");
+        assert.match(detail.content, /Summarize commits\./);
+
+        // Builtin skills cannot be toggled or deleted
+        await assert.rejects(() => toggleSkill(builtinSkill.id, false, paths));
+        await assert.rejects(() => deleteSkill(builtinSkill.id, paths));
+
+        await deleteSkill(createdGlobal.id, paths);
+        const afterDelete = await discoverSkills(paths);
+        assert.equal(afterDelete.some((s) => s.name === "notes-helper"), false);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("ClientTools bounds file reads and terminal output limits while keeping small reads exact", async () => {
+    const small = readTextFileSlice("alpha\nbeta\ngamma");
+    assert.equal(small.truncated, false);
+    assert.equal(small.content, "alpha\nbeta\ngamma");
+
+    const manyLines = Array.from({ length: 750 }, (_, idx) => `line-${idx + 1}`).join("\n");
+    const defaultSlice = readTextFileSlice(manyLines);
+    assert.equal(defaultSlice.truncated, true);
+    assert.match(defaultSlice.content, /^line-1\n/);
+    assert.match(defaultSlice.content, /line-600\n/);
+    assert.ok(!defaultSlice.content.includes("line-601\n"));
+    assert.match(defaultSlice.content, new RegExp(`line: ${DEFAULT_READ_LINE_LIMIT + 1}, limit: ${DEFAULT_READ_LINE_LIMIT}`));
+
+    const nextSlice = readTextFileSlice(manyLines, DEFAULT_READ_LINE_LIMIT + 1, 200);
+    assert.equal(nextSlice.truncated, false);
+    assert.match(nextSlice.content, /^line-601\n/);
+    assert.match(nextSlice.content, /\nline-750$/);
+
+    const clampedLimit = readTextFileSlice(Array.from({ length: 900 }, (_, i) => `r-${i + 1}`).join("\n"), 1, 5000);
+    assert.equal(clampedLimit.truncated, true);
+    assert.match(clampedLimit.content, new RegExp(`第 1–${MAX_READ_LINE_LIMIT} 行`));
+
+    const longContent = Array.from({ length: 200 }, (_, i) => `L${i + 1}: ` + "x".repeat(400)).join("\n");
+    const charCapped = readTextFileSlice(longContent);
+    assert.equal(charCapped.truncated, true);
+    assert.ok(charCapped.content.length <= MAX_READ_CHARS + 200);
+    assert.match(charCapped.content, /单次读取字符上限/);
+
+    assert.equal(resolveTerminalOutputLimit(undefined), DEFAULT_TERMINAL_OUTPUT_BYTES);
+    assert.equal(resolveTerminalOutputLimit(10_000_000), MAX_TERMINAL_OUTPUT_BYTES);
+    assert.equal(resolveTerminalOutputLimit(256), 1024);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magy-tools-"));
+    try {
+        const sampleFile = path.join(dir, "sample.txt");
+        fs.writeFileSync(sampleFile, manyLines, "utf8");
+        const untrusted = new ClientTools(() => [dir], () => false);
+        const readRes = await untrusted.handle("fs/read_text_file", { path: sampleFile }) as { content: string };
+        assert.match(readRes.content, /line-600/);
+        await assert.rejects(() => untrusted.handle("fs/write_text_file", { path: sampleFile, content: "nope" }), /未受信任/);
+
+        const trusted = new ClientTools(() => [dir], () => true);
+        await assert.rejects(() => trusted.handle("fs/write_text_file", { path: path.join(dir, "..", "escape.txt"), content: "nope" }), /超出当前工作区/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("continuation skips internal thoughts and applyTurnUsage does not inflate contextUsed", () => {
+    const cont = buildContinuation("对话", [
+        { role: "thought", text: "内部大段推理 ".repeat(500) },
+        { role: "user", text: "修复构建脚本" },
+        { role: "assistant", text: "已修改 esbuild.mjs" },
+    ]);
+    assert.ok(!cont.includes("内部大段推理"));
+    assert.match(cont, /已修改 esbuild\.mjs/);
+
+    const chat: ChatRecord = {
+        id: "c-stats",
+        title: "测试",
+        createdAt: 1,
+        updatedAt: 1,
+        needsContext: false,
+        messages: [],
+    };
+    ensureChatTokenStats(chat);
+    // Multi-step turn reports cumulative tokens > 200k, must not falsify contextUsed when usage_update is absent
+    applyTurnUsage(chat, {
+        inputTokens: 120_000,
+        outputTokens: 8_000,
+        cachedReadTokens: 600_000,
+        cachedWriteTokens: 0,
+        thoughtTokens: 4_000,
+        totalTokens: 732_000,
+    }, { modelName: "Gemini 4 Hydrogen (High)" });
+    assert.equal(chat.tokenStats?.contextUsed, 0);
+    assert.equal(chat.tokenStats?.total.totalTokens, 732_000);
+    assert.equal(chat.tokenStats?.turns, 1);
+
+    applyContextUsage(chat, 84_500, 1_048_576);
+    assert.equal(chat.tokenStats?.contextUsed, 84_500);
+    assert.equal(chat.tokenStats?.contextSize, 1_048_576);
+
+    assert.equal(toDisplayPath("c:\\repo\\src\\a.ts", ["c:\\repo"]), "src/a.ts");
+    const editSummary = formatToolSummary("edit", "Edit", {}, [{ path: "c:\\repo\\src\\a.ts", oldText: "a\nb", newText: "a\nc\nd" }], "", ["c:\\repo"]);
+    assert.equal(editSummary.title, "编辑 a.ts");
+    assert.equal(editSummary.detail, "+2 -1");
+
+    const longUserMsg = "用户长需求".repeat(1000);
+    const longCont = buildContinuation("长对话", [{ role: "user", text: longUserMsg }]);
+    assert.ok(longCont.length > 4500 && longCont.length < 7000);
+
+    assert.equal(resolveCompactMilestone(299_999, 1_048_576), null);
+    assert.deepEqual(resolveCompactMilestone(300_000, 1_048_576), { key: "tok:300000", threshold: 300_000, label: "300K", severity: "warn" });
+    assert.deepEqual(resolveCompactMilestone(620_000, 1_048_576), { key: "tok:600000", threshold: 600_000, label: "600K", severity: "warn" });
+    assert.deepEqual(resolveCompactMilestone(910_000, 1_048_576), { key: "tok:900000", threshold: 900_000, label: "900K", severity: "danger" });
+    assert.equal(resolveCompactMilestone(100_000, 200_000), null);
+    assert.deepEqual(resolveCompactMilestone(125_000, 200_000), { key: "pct:120000", threshold: 120_000, label: "60%", severity: "warn" });
+    assert.deepEqual(resolveCompactMilestone(175_000, 200_000), { key: "pct:170000", threshold: 170_000, label: "85%", severity: "danger" });
 });

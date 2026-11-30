@@ -4,7 +4,8 @@ import { spawn } from "node:child_process";
 const watch = process.argv.includes("--watch");
 const withTsc = process.argv.includes("--with-tsc");
 
-const buildOptions = {
+/** @type {import("esbuild").BuildOptions} */
+const jsOptions = {
     entryPoints: ["src/webview/main.ts"],
     bundle: true,
     outfile: "out/webview/ui.js",
@@ -16,9 +17,23 @@ const buildOptions = {
     logLevel: "info",
 };
 
+/** @type {import("esbuild").BuildOptions} */
+const cssOptions = {
+    entryPoints: ["src/webview/styles/index.css"],
+    bundle: true,
+    outfile: "out/webview/ui.css",
+    minify: false,
+    sourcemap: true,
+    charset: "utf8",
+    logLevel: "info",
+};
+
 if (watch) {
-    const ctx = await esbuild.context(buildOptions);
-    await ctx.watch();
+    const [jsCtx, cssCtx] = await Promise.all([
+        esbuild.context(jsOptions),
+        esbuild.context(cssOptions),
+    ]);
+    await Promise.all([jsCtx.watch(), cssCtx.watch()]);
     if (withTsc) {
         const tsc = spawn("npx", ["tsc", "-watch", "-p", "./"], {
             stdio: "inherit",
@@ -26,12 +41,12 @@ if (watch) {
         });
         const stop = async () => {
             tsc.kill();
-            await ctx.dispose();
+            await Promise.all([jsCtx.dispose(), cssCtx.dispose()]);
             process.exit(0);
         };
         process.on("SIGINT", () => void stop());
         process.on("SIGTERM", () => void stop());
     }
 } else {
-    await esbuild.build(buildOptions);
+    await Promise.all([esbuild.build(jsOptions), esbuild.build(cssOptions)]);
 }

@@ -1,12 +1,13 @@
 import { inferToolFileTarget, normalizeToolMeta, renderDiffs, unwrapJsonOutput } from "./diff";
 import { initDragAndDrop } from "./dnd";
 import { renderElicitation, type ElicitationContext } from "./elicitation";
+import { handleExtensionsHostMessage, renderExtensions, type ExtensionsContext } from "./extensions";
 import { renderHistory, renderHistoryConfirm, renderHistoryItems, type HistoryContext } from "./history";
 import { attachmentIconSvg, iconSvg } from "./icons";
 import { renderMarkdown } from "./markdown";
 import { applyTypography, renderSettings, type SettingsContext } from "./settings";
 import { renderSetup, shouldShowSetup, type SetupContext } from "./setup";
-import { renderUsage, renderUsagePill, type UsageContext } from "./usage";
+import { renderCompactAlert, renderUsage, renderUsagePill, type UsageContext } from "./usage";
 import type {
     CodeAttachment,
     CommandView,
@@ -23,10 +24,12 @@ const messagesEl = document.getElementById("messages") as HTMLElement;
 const historyEl = document.getElementById("history-panel") as HTMLElement;
 const settingsEl = document.getElementById("settings-panel");
 const usageEl = document.getElementById("usage-panel");
+const extensionsEl = document.getElementById("extensions-panel");
 const elicitationEl = document.getElementById("elicitation");
 const permissionEl = document.getElementById("permission") as HTMLElement;
 const setupEl = document.getElementById("setup");
 const authEl = document.getElementById("auth") as HTMLElement;
+const compactAlertEl = document.getElementById("compact-alert");
 const selectorsEl = document.getElementById("selectors") as HTMLElement;
 const slashEl = document.getElementById("slash") as HTMLElement;
 const chipsEl = document.getElementById("chips") as HTMLElement;
@@ -37,6 +40,7 @@ const statusRowEl = document.getElementById("status-row");
 const statusEl = document.getElementById("statusline") as HTMLButtonElement;
 const usagePillEl = document.getElementById("usage-pill") as HTMLButtonElement | null;
 const historyButton = document.getElementById("history") as HTMLButtonElement;
+const extensionsButton = document.getElementById("extensions");
 const usageButton = document.getElementById("usage");
 const settingsButton = document.getElementById("settings");
 const createButton = document.getElementById("create");
@@ -48,6 +52,10 @@ const ui: UiState = {
     historyOpen: false,
     settingsOpen: false,
     usageOpen: false,
+    extensionsOpen: false,
+    extensionsTab: "mcp",
+    extensionsSignature: "",
+    skillsQuery: "",
     state: emptyState(),
     selectSignature: "",
     historySignature: "",
@@ -105,6 +113,7 @@ const settingsCtx: SettingsContext = {
     settingsButton,
     vscode,
     setSettingsOpen,
+    openExtensions: (tab) => setExtensionsOpen(true, tab),
     resizeInput,
 };
 
@@ -115,6 +124,14 @@ const usageCtx: UsageContext = {
     usagePillEl,
     vscode,
     setUsageOpen,
+};
+
+const extensionsCtx: ExtensionsContext = {
+    ui,
+    extensionsEl,
+    extensionsButton,
+    vscode,
+    setExtensionsOpen,
 };
 
 const elicitationCtx: ElicitationContext = {
@@ -140,6 +157,9 @@ function setHistoryOpen(open: boolean): void {
     }
     if (next && ui.usageOpen) {
         setUsageOpen(false);
+    }
+    if (next && ui.extensionsOpen) {
+        setExtensionsOpen(false);
     }
     ui.historyOpen = next;
     historyButton.classList.toggle("active", next);
@@ -170,6 +190,9 @@ function setSettingsOpen(open: boolean): void {
     if (next && ui.usageOpen) {
         setUsageOpen(false);
     }
+    if (next && ui.extensionsOpen) {
+        setExtensionsOpen(false);
+    }
     ui.settingsOpen = next;
     if (settingsButton) {
         settingsButton.classList.toggle("active", next);
@@ -189,6 +212,9 @@ function setUsageOpen(open: boolean): void {
     if (next && ui.settingsOpen) {
         setSettingsOpen(false);
     }
+    if (next && ui.extensionsOpen) {
+        setExtensionsOpen(false);
+    }
     ui.usageOpen = next;
     if (next) {
         ui.usageSignature = "";
@@ -196,10 +222,37 @@ function setUsageOpen(open: boolean): void {
     renderUsage(usageCtx);
 }
 
+function setExtensionsOpen(open: boolean, tab?: "mcp" | "skills"): void {
+    const next = Boolean(open);
+    const tabChanged = Boolean(tab && ui.extensionsTab !== tab);
+    if (tab) {
+        ui.extensionsTab = tab;
+    }
+    if (ui.extensionsOpen === next && !tabChanged) {
+        return;
+    }
+    if (next && ui.historyOpen) {
+        setHistoryOpen(false);
+    }
+    if (next && ui.settingsOpen) {
+        setSettingsOpen(false);
+    }
+    if (next && ui.usageOpen) {
+        setUsageOpen(false);
+    }
+    ui.extensionsOpen = next;
+    ui.extensionsSignature = "";
+    renderExtensions(extensionsCtx);
+    if (next) {
+        vscode.postMessage({ type: "refreshExtensions" });
+    }
+}
+
 createButton?.addEventListener("click", () => {
     setHistoryOpen(false);
     setSettingsOpen(false);
     setUsageOpen(false);
+    setExtensionsOpen(false);
     vscode.postMessage({ type: "newChat" });
 });
 
@@ -207,6 +260,7 @@ importButton?.addEventListener("click", () => {
     setHistoryOpen(false);
     setSettingsOpen(false);
     setUsageOpen(false);
+    setExtensionsOpen(false);
     vscode.postMessage({ type: "importCursor" });
 });
 
@@ -214,6 +268,7 @@ exportButton?.addEventListener("click", () => {
     setHistoryOpen(false);
     setSettingsOpen(false);
     setUsageOpen(false);
+    setExtensionsOpen(false);
     vscode.postMessage({ type: "exportChat" });
 });
 
@@ -221,6 +276,13 @@ historyButton.addEventListener("click", (event) => {
     event.stopPropagation();
     setHistoryOpen(!ui.historyOpen);
 });
+
+if (extensionsButton) {
+    extensionsButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setExtensionsOpen(!ui.extensionsOpen);
+    });
+}
 
 if (usageButton) {
     usageButton.addEventListener("click", (event) => {
@@ -321,11 +383,22 @@ document.addEventListener("mousedown", (event) => {
     if (ui.usageOpen && !target?.closest("#usage-panel, #usage, #usage-pill")) {
         setUsageOpen(false);
     }
+    if (ui.extensionsOpen && !target?.closest("#extensions-panel, #extensions")) {
+        setExtensionsOpen(false);
+    }
 });
 
 document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && ui.openPicker) {
         closePicker();
+        return;
+    }
+    if (event.key === "Escape" && ui.extensionsOpen) {
+        event.preventDefault();
+        setExtensionsOpen(false);
+        if (!inputEl.disabled) {
+            inputEl.focus();
+        }
         return;
     }
     if (event.key === "Escape" && ui.usageOpen) {
@@ -383,6 +456,9 @@ if (composerEl) {
         if (ui.usageOpen) {
             setUsageOpen(false);
         }
+        if (ui.extensionsOpen) {
+            setExtensionsOpen(false);
+        }
         const target = event.target instanceof Element ? event.target : null;
         if (target?.closest("button, select, a, textarea, label")) {
             return;
@@ -407,6 +483,9 @@ messagesEl.addEventListener("mousedown", () => {
     }
     if (ui.usageOpen) {
         setUsageOpen(false);
+    }
+    if (ui.extensionsOpen) {
+        setExtensionsOpen(false);
     }
 });
 
@@ -472,6 +551,13 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
     } else if (message.type === "toggleUsage") {
         const targetOpen = typeof message.open === "boolean" ? message.open : !ui.usageOpen;
         setUsageOpen(targetOpen);
+    } else if (message.type === "toggleExtensions") {
+        const targetOpen = typeof message.open === "boolean"
+            ? message.open
+            : (message.tab && ui.extensionsOpen && ui.extensionsTab !== message.tab ? true : !ui.extensionsOpen);
+        setExtensionsOpen(targetOpen, message.tab);
+    } else if (message.type === "skillDetail" || message.type === "extensionActionResult") {
+        handleExtensionsHostMessage(extensionsCtx, message);
     }
 });
 
@@ -738,6 +824,9 @@ function placeAuth(): void {
             footer.insertBefore(elicitationEl, composerEl);
         }
         footer.insertBefore(permissionEl, composerEl);
+        if (compactAlertEl) {
+            footer.insertBefore(compactAlertEl, composerEl);
+        }
         footer.insertBefore(slashEl, composerEl);
         if (statusRowEl) {
             if (statusEl.parentElement !== statusRowEl) {
@@ -1235,6 +1324,14 @@ function renderChrome(): void {
     const isGate = !(ui.state.messages || []).length && (!authEl.hidden || setupShown);
     renderUsage(usageCtx);
     renderUsagePill(usagePillEl, ui, isGate);
+    renderCompactAlert({
+        el: compactAlertEl,
+        ui,
+        vscode,
+        isGate,
+        hasOverlayPrompt: Boolean(ui.state.permission || ui.state.elicitation),
+    });
+    renderExtensions(extensionsCtx);
     renderSelectors();
     renderChips();
     renderSlash();

@@ -147,6 +147,7 @@ function runCliCommand(
             stdio: ["pipe", "pipe", "pipe"],
             windowsHide: true,
             detached: false,
+            shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(binary),
         });
         child.stdin.on("error", () => undefined);
         child.stdin.end();

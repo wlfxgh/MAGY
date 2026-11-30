@@ -2,8 +2,13 @@ import { ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import * as vscode from "vscode";
 import { asRecord } from "../util";
+
+export const DEFAULT_READ_LINE_LIMIT = 600;
+export const MAX_READ_LINE_LIMIT = 800;
+export const MAX_READ_CHARS = 48_000;
+export const DEFAULT_TERMINAL_OUTPUT_BYTES = 48 * 1024;
+export const MAX_TERMINAL_OUTPUT_BYTES = 256 * 1024;
 
 interface ManagedTerminal {
     proc: ChildProcess;
@@ -15,10 +20,72 @@ interface ManagedTerminal {
     done: Promise<void>;
 }
 
+/** Slices text by 1-based line and char bounds so a single ACP file read cannot flood context. */
+export function readTextFileSlice(
+    rawText: string,
+    lineParam?: unknown,
+    limitParam?: unknown,
+): { content: string; truncated: boolean } {
+    const hasLine = lineParam !== undefined && lineParam !== null;
+    const hasLimit = limitParam !== undefined && limitParam !== null;
+    const lines = rawText.split(/\r?\n/);
+    const totalLines = lines.length;
+    const start = hasLine ? Math.max(Math.floor(Number(lineParam) || 1) - 1, 0) : 0;
+    if (start >= totalLines) {
+        return { content: "", truncated: false };
+    }
+
+    const requestedLimit = hasLimit ? Math.max(Math.floor(Number(limitParam) || 0), 0) : DEFAULT_READ_LINE_LIMIT;
+    if (hasLimit && requestedLimit === 0) {
+        return { content: "", truncated: false };
+    }
+    const effectiveLimit = Math.min(requestedLimit, MAX_READ_LINE_LIMIT);
+    const slicedLines = lines.slice(start, start + effectiveLimit);
+    let endLine = start + slicedLines.length;
+    const linesTruncated = endLine < totalLines;
+    let body = slicedLines.join("\n");
+    let charsTruncated = false;
+
+    if (body.length > MAX_READ_CHARS) {
+        let slice = body.slice(0, MAX_READ_CHARS);
+        const lastBreak = slice.lastIndexOf("\n");
+        if (lastBreak > 0 && slicedLines.length > 1) {
+            slice = slice.slice(0, lastBreak);
+            endLine = start + slice.split("\n").length;
+        }
+        body = slice;
+        charsTruncated = true;
+    }
+
+    if (!linesTruncated && !charsTruncated) {
+        return { content: body, truncated: false };
+    }
+
+    const nextLine = Math.min(totalLines, endLine + 1);
+    const reason = charsTruncated ? "单次读取字符上限" : "单次读取行数上限";
+    const notice = `\n\n[... 已按${reason}截断：当前返回第 ${start + 1}–${endLine} 行（共 ${totalLines} 行）；如需继续请传入 line: ${nextLine}, limit: ${DEFAULT_READ_LINE_LIMIT}]`;
+    return { content: `${body}${notice}`, truncated: true };
+}
+
+/** Normalizes terminal output byte limit to a bounded default that protects model context. */
+export function resolveTerminalOutputLimit(rawLimit?: unknown): number {
+    if (rawLimit === undefined || rawLimit === null) {
+        return DEFAULT_TERMINAL_OUTPUT_BYTES;
+    }
+    const parsed = Number(rawLimit);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+        return DEFAULT_TERMINAL_OUTPUT_BYTES;
+    }
+    return Math.min(MAX_TERMINAL_OUTPUT_BYTES, Math.max(Math.floor(parsed), 1024));
+}
+
 export class ClientTools {
     private readonly terminals = new Map<string, ManagedTerminal>();
 
-    constructor(private readonly roots: () => string[]) {}
+    constructor(
+        private readonly roots: () => string[],
+        private readonly isWorkspaceTrusted: () => boolean = () => true,
+    ) {}
 
     async handle(method: string, params: unknown): Promise<unknown> {
         const record = asRecord(params);
@@ -52,19 +119,8 @@ export class ClientTools {
     private async readFile(params: Record<string, unknown>): Promise<{ content: string }> {
         const filePath = requiredPath(params.path);
         const raw = await fs.readFile(filePath);
-        let text = raw.toString("utf8");
-        const hasLine = params.line !== undefined && params.line !== null;
-        const hasLimit = params.limit !== undefined && params.limit !== null;
-        if (hasLine || hasLimit) {
-            const lines = text.split(/\r?\n/);
-            const start = Math.max(Number(hasLine ? params.line : 1) - 1, 0);
-            const limit = hasLimit ? Number(params.limit) : lines.length;
-            text = lines.slice(start, start + Math.max(limit, 0)).join("\n");
-        }
-        if (text.length > 1_000_000) {
-            text = text.slice(0, 1_000_000);
-        }
-        return { content: text };
+        const sliced = readTextFileSlice(raw.toString("utf8"), params.line, params.limit);
+        return { content: sliced.content };
     }
 
     private async writeFile(params: Record<string, unknown>): Promise<Record<string, never>> {
@@ -109,7 +165,7 @@ export class ClientTools {
             proc,
             output: "",
             truncated: false,
-            limit: Math.max(Number(params.outputByteLimit ?? 1024 * 1024) || 1024 * 1024, 1024),
+            limit: resolveTerminalOutputLimit(params.outputByteLimit),
             exitCode: null,
             signal: null,
             done: Promise.resolve(),
@@ -198,7 +254,7 @@ export class ClientTools {
     }
 
     private assertTrusted(): void {
-        if ((vscode.workspace.workspaceFolders?.length ?? 0) > 0 && vscode.workspace.isTrusted === false) {
+        if (!this.isWorkspaceTrusted()) {
             throw new Error("工作区未受信任，已拒绝执行");
         }
     }

@@ -1,6 +1,5 @@
 import { currentSettings } from "./settings";
 import type { UiState, VsCodeApi, ViewState } from "./types";
-import { proxyDisplay } from "./utils";
 
 export interface SetupContext {
     ui: UiState;
@@ -40,11 +39,11 @@ export function renderSetup(ctx: SetupContext): boolean {
         title.textContent = "欢迎使用 MAGY";
         const badge = document.createElement("span");
         badge.className = "setup-badge";
-        badge.textContent = "首次准备";
+        badge.textContent = "系统 CLI";
         heroTop.append(title, badge);
         const sub = document.createElement("p");
         sub.className = "setup-sub";
-        sub.textContent = "在侧边栏中使用 Antigravity（反重力）AI 编程助手，完成下方准备即可开始。";
+        sub.textContent = "在侧边栏中连接系统安装的 Antigravity（反重力 / agy）CLI 编程助手。";
         hero.append(heroTop, sub);
 
         const steps = document.createElement("div");
@@ -90,28 +89,28 @@ export function renderSetup(ctx: SetupContext): boolean {
         head2.className = "setup-step-head";
         const title2 = document.createElement("span");
         title2.className = "setup-step-title";
-        title2.textContent = "配置网络代理";
+        title2.textContent = "准备系统 agy CLI";
         const tag2 = document.createElement("span");
         tag2.className = "setup-tag optional";
-        tag2.textContent = "可选";
+        tag2.textContent = "PATH / 自定义";
         head2.append(title2, tag2);
         const desc2 = document.createElement("p");
         desc2.className = "setup-step-desc";
-        desc2.textContent = "首次需要下载 Antigravity 运行时，如网络受限请填写本机代理。";
-        const proxyInput = document.createElement("input");
-        proxyInput.type = "text";
-        proxyInput.className = "setup-input";
-        proxyInput.dataset.setupProxy = "1";
-        proxyInput.spellcheck = false;
-        proxyInput.autocomplete = "off";
-        proxyInput.placeholder = "http://127.0.0.1:7890（留空继承编辑器）";
-        proxyInput.addEventListener("input", () => {
-            proxyInput.dataset.dirty = "1";
+        desc2.textContent = "请先在系统环境中安装 Antigravity CLI（确保终端可执行 agy），或在此填写可执行文件完整路径。";
+        const binaryInput = document.createElement("input");
+        binaryInput.type = "text";
+        binaryInput.className = "setup-input";
+        binaryInput.dataset.setupBinary = "1";
+        binaryInput.spellcheck = false;
+        binaryInput.autocomplete = "off";
+        binaryInput.placeholder = "留空自动检测系统 PATH 中的 agy";
+        binaryInput.addEventListener("input", () => {
+            binaryInput.dataset.dirty = "1";
         });
         const hint2 = document.createElement("div");
         hint2.className = "setup-hint";
         hint2.dataset.setupHint = "1";
-        body2.append(head2, desc2, proxyInput, hint2);
+        body2.append(head2, desc2, binaryInput, hint2);
         step2.append(num2, body2);
 
         steps.append(step1, step2);
@@ -126,11 +125,11 @@ export function renderSetup(ctx: SetupContext): boolean {
         startBtn.type = "button";
         startBtn.className = "setup-primary-btn primary";
         const submitSetup = (): void => {
-            proxyInput.dataset.dirty = "";
-            vscode.postMessage({ type: "startSetup", proxy: proxyInput.value });
+            binaryInput.dataset.dirty = "";
+            vscode.postMessage({ type: "startSetup", binaryPath: binaryInput.value });
         };
         startBtn.addEventListener("click", submitSetup);
-        proxyInput.addEventListener("keydown", (event) => {
+        binaryInput.addEventListener("keydown", (event) => {
             if (event.isComposing || event.keyCode === 229) {
                 return;
             }
@@ -143,7 +142,7 @@ export function renderSetup(ctx: SetupContext): boolean {
         const altBtn = document.createElement("button");
         altBtn.type = "button";
         altBtn.className = "setup-link-btn";
-        altBtn.textContent = "已有本地 agy？打开设置指定路径";
+        altBtn.textContent = "打开设置（配置代理、路径或参数）";
         altBtn.addEventListener("click", (event) => {
             event.stopPropagation();
             setSettingsOpen(true);
@@ -152,31 +151,25 @@ export function renderSetup(ctx: SetupContext): boolean {
 
         const tips = document.createElement("div");
         tips.className = "setup-tips";
-        tips.textContent = "选中代码按 Ctrl+Alt+L / Cmd+Alt+L 加入对话；顶栏可导入 Cursor 对话或查看用量。";
+        tips.textContent = "选中代码按 Ctrl+Alt+L / Cmd+Alt+L 加入对话；顶栏可管理 MCP 与 Skills 或查看用量。";
 
         shell.append(hero, steps, errBox, actions, tips);
         setupEl.append(shell);
     }
 
     const cfg = currentSettings(ui);
-    const proxyInput = setupEl.querySelector<HTMLInputElement>('input[data-setup-proxy="1"]');
+    const binaryInput = setupEl.querySelector<HTMLInputElement>('input[data-setup-binary="1"]');
     const hintEl = setupEl.querySelector<HTMLElement>('[data-setup-hint="1"]');
     const errEl = setupEl.querySelector<HTMLElement>(".setup-error");
     const startBtn = setupEl.querySelector<HTMLButtonElement>(".setup-primary-btn");
 
-    if (proxyInput && proxyInput.dataset.dirty !== "1" && document.activeElement !== proxyInput) {
-        proxyInput.value = proxyDisplay(cfg.proxy);
+    if (binaryInput && binaryInput.dataset.dirty !== "1" && document.activeElement !== binaryInput) {
+        binaryInput.value = cfg.binaryPath;
     }
     if (hintEl) {
-        const explicit = proxyDisplay(cfg.proxy);
-        const effective = proxyDisplay(cfg.effectiveProxy);
-        if (explicit) {
-            hintEl.textContent = `当前已配置：${explicit}`;
-        } else if (effective) {
-            hintEl.textContent = `当前自动继承编辑器代理：${effective}`;
-        } else {
-            hintEl.textContent = "留空则直接连接；如需代理可填写地址（如 127.0.0.1:7890）";
-        }
+        hintEl.textContent = cfg.binaryPath
+            ? `当前配置路径：${cfg.binaryPath}`
+            : "留空时自动在系统 PATH 及常见安装目录中查找 agy";
     }
     const isError = ui.state.status === "error";
     const errText = isError ? String(ui.state.statusText || "").trim() : "";
@@ -185,7 +178,7 @@ export function renderSetup(ctx: SetupContext): boolean {
         errEl.textContent = errText;
     }
     if (startBtn) {
-        startBtn.textContent = isError ? "重新下载并启动" : "下载并启动 Antigravity";
+        startBtn.textContent = cfg.binaryPath ? "使用指定路径并连接" : "重新检测系统 agy 并连接";
     }
 
     return true;

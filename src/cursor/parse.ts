@@ -112,17 +112,19 @@ export function messagesFromComposer(data: unknown, bubbles: ReadonlyMap<string,
     return messages;
 }
 
-export function buildContinuation(title: string, messages: readonly TranscriptMessage[], budget = 60000): string {
+export const DEFAULT_CONTINUATION_BUDGET = 40_000;
+
+export function buildContinuation(title: string, messages: readonly TranscriptMessage[], budget = DEFAULT_CONTINUATION_BUDGET): string {
     const blocks: string[] = [];
     let used = 0;
     let included = 0;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
         const message = messages[index];
-        if (!message.text.trim()) {
+        if (message.role === "thought" || !message.text.trim()) {
             continue;
         }
         const heading = message.role === "tool" && message.title ? `工具 ${message.title}` : roleLabel(message.role);
-        const limit = message.role === "tool" || message.role === "thought" ? 1500 : 8000;
+        const limit = message.role === "tool" ? 800 : 6000;
         const block = `## ${heading}\n${clip(message.text.trim(), limit)}`;
         if (blocks.length && used + block.length > budget) {
             break;
@@ -132,7 +134,8 @@ export function buildContinuation(title: string, messages: readonly TranscriptMe
         included += 1;
     }
     blocks.reverse();
-    const omitted = Math.max(messages.length - included, 0);
+    const eligibleCount = messages.filter((item) => item.role !== "thought" && item.text.trim()).length;
+    const omitted = Math.max(eligibleCount - included, 0);
     const head = [
         `以下是从 Cursor 导入的既有对话，标题为「${title || "未命名对话"}」。请把这些内容当作已经发生的上下文，在此基础上继续，不要重复已经完成的工作。`,
     ];

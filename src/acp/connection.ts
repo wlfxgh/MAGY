@@ -59,6 +59,7 @@ export class AcpConnection {
             stdio: ["pipe", "pipe", "pipe"],
             windowsHide: true,
             detached: process.platform !== "win32",
+            shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(binary),
         });
         this.proc.stdout.on("data", (chunk: Buffer) => {
             for (const message of this.decoder.push(chunk)) {

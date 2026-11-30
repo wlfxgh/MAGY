@@ -12,8 +12,13 @@ import type {
     ElicitationFieldView,
     ElicitationOption,
     ElicitationView,
+    ExtensionScope,
+    ExtensionsStateView,
     HostMessage,
     LinkStatus,
+    McpServerInput,
+    McpServerView,
+    McpTransport,
     MessageRole,
     ModeView,
     PermissionView,
@@ -23,7 +28,10 @@ import type {
     SelectChoice,
     SettingsPatch,
     SettingsView,
+    SkillInput,
+    SkillView,
     StoredMessage,
+    TokenCostBreakdown,
     TokenUsage,
     ToolDiff,
     ViewState,
@@ -44,8 +52,13 @@ export type {
     ElicitationFieldView,
     ElicitationOption,
     ElicitationView,
+    ExtensionScope,
+    ExtensionsStateView,
     HostMessage,
     LinkStatus,
+    McpServerInput,
+    McpServerView,
+    McpTransport,
     MessageRole,
     ModeView,
     PermissionView,
@@ -55,7 +68,10 @@ export type {
     SelectChoice,
     SettingsPatch,
     SettingsView,
+    SkillInput,
+    SkillView,
     StoredMessage,
+    TokenCostBreakdown,
     TokenUsage,
     ToolDiff,
     ViewState,
@@ -86,6 +102,10 @@ export interface UiState {
     historyOpen: boolean;
     settingsOpen: boolean;
     usageOpen: boolean;
+    extensionsOpen: boolean;
+    extensionsTab: "mcp" | "skills";
+    extensionsSignature: string;
+    skillsQuery: string;
     state: ViewState;
     selectSignature: string;
     historySignature: string;

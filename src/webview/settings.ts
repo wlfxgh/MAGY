@@ -8,6 +8,7 @@ export interface SettingsContext {
     settingsButton: HTMLElement | null;
     vscode: VsCodeApi;
     setSettingsOpen: (open: boolean) => void;
+    openExtensions?: (tab: "mcp" | "skills") => void;
     resizeInput: () => void;
 }
 
@@ -494,9 +495,40 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
 
         pathGroup.append(
             pathTitle,
-            makePathField("binaryPath", "自定义反重力路径 (binaryPath)", "留空使用插件内置版本"),
+            makePathField("binaryPath", "Antigravity CLI 路径 (binaryPath)", "留空自动使用系统 PATH 中的 agy"),
             makePathField("cursorDataDir", "Cursor 数据目录 (cursorDataDir)", "留空自动探测本机 Cursor 目录"),
         );
+
+        const extGroup = document.createElement("div");
+        extGroup.className = "settings-group";
+        const extTitle = document.createElement("div");
+        extTitle.className = "settings-group-title";
+        extTitle.textContent = "扩展与能力";
+        const extGrid = document.createElement("div");
+        extGrid.className = "settings-actions-grid";
+        const mcpBtn = document.createElement("button");
+        mcpBtn.type = "button";
+        mcpBtn.className = "settings-action-btn";
+        mcpBtn.dataset.extEntry = "mcp";
+        mcpBtn.textContent = "配置 MCP 服务器";
+        mcpBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            ctx.openExtensions?.("mcp");
+        });
+        const skillBtn = document.createElement("button");
+        skillBtn.type = "button";
+        skillBtn.className = "settings-action-btn";
+        skillBtn.dataset.extEntry = "skills";
+        skillBtn.textContent = "管理 Skills 技能";
+        skillBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            ctx.openExtensions?.("skills");
+        });
+        extGrid.append(mcpBtn, skillBtn);
+        const extHint = document.createElement("div");
+        extHint.className = "settings-hint";
+        extHint.textContent = "支持全局 (~/.gemini/config) 与当前工作区 (.agents) 配置，也可在输入框发送 /mcp 或 /skills。";
+        extGroup.append(extTitle, extGrid, extHint);
 
         const actGroup = document.createElement("div");
         actGroup.className = "settings-group";
@@ -507,7 +539,7 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         actGrid.className = "settings-actions-grid";
         const makeActionBtn = (
             label: string,
-            msgType: "install" | "setApiKey" | "showLog" | "retry",
+            msgType: "checkRuntime" | "setApiKey" | "showLog" | "retry",
             closePanel: boolean,
         ): HTMLButtonElement => {
             const btn = document.createElement("button");
@@ -525,13 +557,13 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         const logBtn = makeActionBtn("查看运行日志", "showLog", false);
         logBtn.classList.add("wide");
         actGrid.append(
-            makeActionBtn("检查运行时更新", "install", true),
+            makeActionBtn("检测系统 CLI", "checkRuntime", true),
             makeActionBtn("重连反重力", "retry", true),
             logBtn,
         );
         actGroup.append(actTitle, actGrid);
 
-        body.append(accountGroup, displayGroup, netGroup, permGroup, pathGroup, actGroup);
+        body.append(accountGroup, displayGroup, netGroup, permGroup, pathGroup, extGroup, actGroup);
         shell.append(head, body);
         settingsEl.append(shell);
     }
@@ -612,7 +644,7 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         accTextEl.textContent = authed
             ? "已登录 Antigravity"
             : (!ui.state.runtimeInstalled
-                ? "尚未安装运行时"
+                ? "未检测到系统 agy CLI"
                 : (ui.state.status === "connecting" ? "正在检查登录状态…" : "未登录"));
     }
     if (tierEl) {

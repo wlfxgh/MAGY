@@ -1,5 +1,16 @@
 # Change Log
 
+## 0.3.0
+
+- **改为使用系统 Antigravity CLI (`agy`)**：移除内置运行时下载与自更新，改为自动按 `magy.binaryPath`、系统常见安装目录（Windows 优先识别 `%LOCALAPPDATA%\agy\bin\agy.exe`）与 `PATH` 解析系统 `agy`，新增 `MAGY: 检测系统 Antigravity CLI (agy)` 命令
+- **新增 MCP 与 Skills 管理面板**：支持在侧边栏统一查看、创建、编辑与启停全局和工作区级 MCP 服务器（Stdio / HTTP）及 Skills（`SKILL.md` / `skills.json`），支持 `/mcp` 与 `/skills` 快捷命令、文件保存自动刷新及上下文开销提示
+- **增强 Token、缓存命中率与 API 参考花费统计**：用量面板新增缓存命中率、缓存节省金额与主流模型 API 参考花费估算，并在 Markdown 导出中保留相关统计
+- **上下文防膨胀与压缩提醒**：
+  - 收紧 ACP 客户端 `fs/read_text_file`（默认 `600` 行 / 封顶 `800` 行、`48,000` 字符并附分段续读提示）与终端输出上限（默认 `48 KB` / 封顶 `256 KB`）
+  - 修正缺少 `usage_update` 时 `contextUsed` 被多步累加值高估的问题，并优化 Cursor 导入续接预算（`40,000` 字符，过滤内部 `thought`）
+  - 新增 `300K / 600K / 900K`（小窗口按 `60% / 85%`）上下文阈值弹窗提示与用量面板压缩引导，支持一键 `/compact` 压缩或新建对话
+- **代码模块化拆分**：拆分扩展端 `controller.ts` 子模块与 Webview 模块化 CSS（由 `esbuild` 打包输出 `out/webview/ui.css`），并补充 `GEMINI.md` 与 `.geminiignore`
+
 ## 0.2.3
 
 - 新增账号与登录管理：支持在设置面板及命令面板中进行 Google 账号登录、切换与退出登录，新增账号状态指示并支持清理本地授权凭证

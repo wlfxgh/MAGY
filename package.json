@@ -2,7 +2,7 @@
   "name": "magy",
   "displayName": "MAGY - Antigravity (反重力) AI",
   "description": "在 VS Code 和 Cursor 侧边栏中使用 Antigravity（反重力 / agy）AI 编程助手，支持代码上下文引用、交互式问答、用量统计与 Cursor 对话导入。",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "publisher": "wlfxgh",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -94,8 +94,8 @@
         "icon": "$(file-add)"
       },
       {
-        "command": "magy.installRuntime",
-        "title": "检查或更新内置运行时",
+        "command": "magy.checkRuntime",
+        "title": "检测系统 Antigravity CLI",
         "category": "MAGY"
       },
       {
@@ -129,6 +129,12 @@
         "title": "打开设置",
         "category": "MAGY",
         "icon": "$(gear)"
+      },
+      {
+        "command": "magy.manageExtensions",
+        "title": "管理 MCP 与 Skills",
+        "category": "MAGY",
+        "icon": "$(extensions)"
       },
       {
         "command": "magy.showUsage",
@@ -189,17 +195,17 @@
         "magy.proxy": {
           "type": "string",
           "default": "",
-          "markdownDescription": "HTTP 代理地址（例如 `http://127.0.0.1:7890`），用于运行时下载、认证与代理进程；留空时继承编辑器 `http.proxy` 及系统环境变量。"
+          "markdownDescription": "HTTP 代理地址（例如 `http://127.0.0.1:7890`），用于认证与代理进程；留空时继承编辑器 `http.proxy` 及系统环境变量。"
         },
         "magy.noProxy": {
           "type": "string",
           "default": "localhost,127.0.0.1,::1",
-          "markdownDescription": "不走代理的主机列表，下载与代理进程均遵守该配置。"
+          "markdownDescription": "不走代理的主机列表，代理进程遵守该配置。"
         },
         "magy.binaryPath": {
           "type": "string",
           "default": "",
-          "markdownDescription": "自定义 Antigravity 可执行文件路径；留空时使用扩展全局存储目录中的内置运行时。"
+          "markdownDescription": "自定义系统 Antigravity CLI (`agy`) 可执行文件路径；留空时自动从系统 PATH 及常见安装位置查找。"
         },
         "magy.sandbox": {
           "type": "boolean",

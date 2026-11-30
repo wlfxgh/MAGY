@@ -4,44 +4,34 @@ import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import * as vscode from "vscode";
 import { AcpConnection, RpcError, isAuthError } from "../acp/connection";
-import { contentText, emptyTokenUsage, extractDiffs, flattenOptions, mergeTokenUsage, readAntigravityTier, readAuthMethods, readPromptUsage, readStopReason } from "../acp/content";
+import { contentText, extractDiffs, flattenOptions, readAntigravityTier, readAuthMethods, readPromptUsage, readStopReason } from "../acp/content";
 import { buildElicitationResponse, parseElicitationRequest } from "../acp/elicitation";
 import { ClientTools } from "../acp/tools";
-import { createAbortError, isAbortError } from "../agent/download";
+import { loadWorkspaceAcpMcpServers } from "../agent/extensions";
 import { fetchCreditsQuota, fetchUsageQuota } from "../agent/quota";
-import { AgyRuntime } from "../agent/runtime";
-import { type CursorConversationSummary } from "../cursor/discover";
-import { CursorScanner } from "../cursor/scanner";
-import { buildContinuation, titleFrom, type TranscriptMessage } from "../cursor/parse";
+import { AgyRuntime, createAbortError, isAbortError, type RuntimeInfo } from "../agent/runtime";
+import { buildContinuation, titleFrom } from "../cursor/parse";
 import { agentEnv, normalizeFontSize, readSettings, workspaceCwd, workspacePaths, type AgySettings } from "../settings";
-import { asRecord, clip, countDiffLines, errorMessage, normalizeProxy, redactProxy, resolveProxy, withNetworkHint } from "../util";
+import { asRecord, clip, errorMessage, normalizeProxy, redactProxy, resolveProxy, withNetworkHint } from "../util";
+import { CursorBridge, fromTranscript, toTranscript } from "./cursorBridge";
 import { formatChatAsJson, formatChatAsMarkdown, sanitizeExportFileName } from "./export";
+import { ExtensionBridge } from "./extensionHandlers";
+import { openChatLink, openWorkspaceFile, resolveLocalEntryUri, revealWorkspacePath } from "./fileLinks";
+import { CACHED_QUOTA_KEY, loadCachedQuota, saveCachedQuota } from "./quotaCache";
 import { displayLineRange, formatAttachedPrompt } from "./prompt";
 import { blankMessage, ChatStore } from "./store";
-import type { AccountTierView, AuthMethodView, ChatRecord, ChatTokenStats, CodeAttachment, CommandView, ConfigOptionView, ElicitationAction, ElicitationView, HostMessage, LinkStatus, ModeView, PermissionView, QuotaBucketView, QuotaGroupView, QuotaStateView, StoredMessage, TokenUsage, ToolDiff, ViewState } from "./types";
+import { applyContextUsage, applyTurnUsage } from "./tokenStats";
+import { formatToolSummary, inferToolKind, toDisplayPath, toolBody } from "./toolFormat";
+import type { AuthMethodView, ChatRecord, CodeAttachment, CommandView, ConfigOptionView, ElicitationAction, ElicitationView, HostMessage, LinkStatus, McpServerInput, ModeView, PermissionView, QuotaStateView, SkillInput, StoredMessage, TokenUsage, ViewState } from "./types";
+import { formatTokenCount, formatUsage, renderChatHtml, stopLabel, withBuiltinCommands } from "./viewHtml";
 
 const API_KEY_SECRET = "magy.geminiApiKey";
 const LEGACY_API_KEY_SECRET = "mine-agy.geminiApiKey";
 const PREFERRED_MODE_KEY = "magy.preferredMode";
 const PREFERRED_OPTIONS_KEY = "magy.preferredOptions";
-const CACHED_QUOTA_KEY = "magy.cachedQuota";
 const AUTH_CONFIRMED_KEY = "magy.authConfirmed";
 const SKIP_PERMISSIONS_MODE_ID = "bypass-permissions";
 const UI_LIMIT = 300;
-const BUILTIN_USAGE_COMMAND: CommandView = { name: "usage", description: "查看账号剩余用量与当前对话 Token 统计" };
-
-interface CursorCache {
-    key: string;
-    conversations: CursorConversationSummary[];
-    warnings: string[];
-    fetchedAt: number;
-}
-
-interface CursorPickItem extends vscode.QuickPickItem {
-    summary?: CursorConversationSummary;
-    toggleAll?: boolean;
-    toggleWorkspace?: boolean;
-}
 
 interface PendingElicitation {
     view: ElicitationView;
@@ -69,7 +59,7 @@ export class ChatController implements vscode.Disposable {
     private statusText = "等待连接";
     private hasAuthenticatedInSession = false;
     private hasEverAuthenticated = false;
-    private runtimeLabel = "未安装";
+    private runtimeLabel = "未检测到";
     private runtimeBinary = "";
     private runtimeInstalled = false;
     private quota: QuotaStateView = { loading: false, groups: [] };
@@ -77,11 +67,8 @@ export class ChatController implements vscode.Disposable {
     private quotaCliChain: Promise<void> = Promise.resolve();
     private initialQuotaWarmed = false;
     private quotaWarmTimer: ReturnType<typeof setTimeout> | undefined;
-    private readonly cursorScanner = new CursorScanner();
-    private cursorCache: CursorCache | undefined;
-    private cursorWarmPromise: Promise<CursorCache> | undefined;
-    private cursorWarmKey = "";
-    private cursorWarmTimer: ReturnType<typeof setTimeout> | undefined;
+    private readonly extensionBridge: ExtensionBridge;
+    private readonly cursorBridge: CursorBridge;
     private busy = false;
     private awaitingIdle = false;
     private started = false;
@@ -117,12 +104,25 @@ export class ChatController implements vscode.Disposable {
         private readonly runtime: AgyRuntime,
     ) {
         this.settings = readSettings();
-        this.quota = this.loadCachedQuota();
+        this.quota = loadCachedQuota(this.context.globalState);
+        this.extensionBridge = new ExtensionBridge(
+            () => this.disposed,
+            (message) => this.post(message),
+            () => this.pushStatus(),
+            (reason) => this.applyExtensionChange(reason),
+        );
+        this.cursorBridge = new CursorBridge(
+            () => this.settings.cursorDataDir || "",
+            (line) => this.output.appendLine(line),
+        );
         this.hasEverAuthenticated = Boolean(this.context.globalState.get<boolean>(AUTH_CONFIRMED_KEY));
-        this.tools = new ClientTools(() => {
-            const folders = workspacePaths();
-            return folders.length ? folders : [workspaceCwd()];
-        });
+        this.tools = new ClientTools(
+            () => {
+                const folders = workspacePaths();
+                return folders.length ? folders : [workspaceCwd()];
+            },
+            () => !((vscode.workspace.workspaceFolders?.length ?? 0) > 0 && vscode.workspace.isTrusted === false),
+        );
     }
 
     attach(view: vscode.WebviewView, extensionUri: vscode.Uri): void {
@@ -136,9 +136,14 @@ export class ChatController implements vscode.Disposable {
                 vscode.Uri.joinPath(extensionUri, "out", "webview"),
             ],
         };
-        webview.html = htmlFor(webview, extensionUri);
+        webview.html = renderChatHtml(webview, extensionUri);
         webview.onDidReceiveMessage((message) => {
             void this.onMessage(message);
+        });
+        view.onDidChangeVisibility(() => {
+            if (view.visible && this.view === view) {
+                void this.extensionBridge.refresh();
+            }
         });
         this.syncViewTitle();
     }
@@ -160,6 +165,23 @@ export class ChatController implements vscode.Disposable {
 
     toggleUsage(): void {
         this.post({ type: "toggleUsage" });
+    }
+
+    toggleExtensions(tab?: "mcp" | "skills"): void {
+        this.post({ type: "toggleExtensions", tab });
+        void this.extensionBridge.refresh();
+    }
+
+    onExtensionConfigFileSaved(fsPath: string): void {
+        const lower = fsPath.replace(/\\/g, "/").toLowerCase();
+        if (
+            lower.endsWith("/mcp_config.json")
+            || lower.endsWith("/skill.md")
+            || lower.endsWith("/skill.md.disabled")
+            || lower.endsWith("/skills.json")
+        ) {
+            void this.extensionBridge.refresh();
+        }
     }
 
     async newChat(): Promise<void> {
@@ -196,14 +218,14 @@ export class ChatController implements vscode.Disposable {
         if (!this.view?.visible) {
             await this.focus();
         }
-        const picked = await this.pickConversation();
+        const picked = await this.cursorBridge.pickConversation();
         if (!picked) {
             return;
         }
         const loaded = await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: "正在引入 Cursor 对话",
-        }, () => this.cursorScanner.load(picked, this.settings.cursorDataDir || undefined));
+        }, () => this.cursorBridge.loadConversation(picked));
         const title = loaded.title || picked.title;
         const source = loaded.messages;
         const visible = source.length > UI_LIMIT ? source.slice(-UI_LIMIT) : source;
@@ -239,106 +261,39 @@ export class ChatController implements vscode.Disposable {
         }
     }
 
-    async installRuntime(): Promise<void> {
+    async checkRuntime(): Promise<void> {
         if (this.busy) {
-            void vscode.window.showWarningMessage("当前正在生成，请稍后再检查更新");
+            void vscode.window.showWarningMessage("当前正在生成，请稍后再检测系统 CLI");
             return;
         }
-        const network = this.network();
-        const checkAbort = new AbortController();
-        let check;
-        try {
-            check = await vscode.window.withProgress({
-                location: vscode.ProgressLocation.Notification,
-                title: "正在检查 Antigravity 更新",
-                cancellable: true,
-            }, (_progress, token) => {
-                token.onCancellationRequested(() => checkAbort.abort());
-                return this.runtime.checkUpdate({
-                    proxy: network.proxy,
-                    noProxy: network.noProxy,
-                    signal: checkAbort.signal,
-                });
-            });
-        } catch (error) {
-            if (isAbortError(error)) {
-                return;
-            }
-            void vscode.window.showErrorMessage(`检查更新失败：${withNetworkHint(error)}`);
-            return;
-        }
+        const installed = await this.runtime.inspectInstalled(this.settings.binaryPath || undefined);
         if (this.disposed) {
             return;
         }
-
-        if (!check.hasUpdate) {
-            const action = await vscode.window.showInformationMessage(
-                `当前内置 Antigravity 已是最新版本 (${check.installedVersion})。`,
-                "强制重新安装",
-            );
-            if (action !== "强制重新安装") {
-                return;
-            }
-        } else if (check.installedVersion) {
-            const action = await vscode.window.showInformationMessage(
-                `发现 Antigravity 新版本 ${check.latestVersion}（当前 ${check.installedVersion}），是否立即更新？`,
-                "立即更新",
-            );
-            if (action !== "立即更新") {
-                return;
-            }
-        }
-
-        this.stopProcess();
-        const gen = this.connectGeneration;
-        const abort = new AbortController();
-        this.connectAbort = abort;
-        this.status = "connecting";
-        this.statusText = check.installedVersion ? `正在更新至 ${check.latestVersion}` : `正在下载 ${check.latestVersion}`;
-        this.pushStatus();
-        try {
-            const info = await this.runtime.ensure({
-                proxy: network.proxy,
-                noProxy: network.noProxy,
-                force: true,
-                manifest: check.manifest,
-                signal: abort.signal,
-                onProgress: (text) => {
-                    if (this.disposed || gen !== this.connectGeneration) {
-                        return;
-                    }
-                    this.statusText = text;
-                    this.pushStatus();
-                },
-            });
-            if (this.disposed || gen !== this.connectGeneration) {
-                return;
-            }
-            this.runtimeBinary = info.binary;
-            this.runtimeInstalled = true;
-            this.runtimeLabel = `内置 ${info.version}`;
-            if (this.settings.binaryPath) {
-                this.status = "disconnected";
-                this.statusText = `已安装 ${info.version}（当前仍使用 magy.binaryPath 指定的路径）`;
-                this.pushStatus();
-                return;
-            }
-            this.status = "connecting";
-            this.statusText = check.hasUpdate
-                ? `已更新至 ${info.version}，正在重连`
-                : `已重新安装 ${info.version}，正在重连`;
+        if (!installed) {
+            this.stopProcess();
+            this.runtimeInstalled = false;
+            this.runtimeBinary = "";
+            this.runtimeLabel = "未检测到";
+            this.status = "setup";
+            this.statusText = this.settings.binaryPath
+                ? `未找到指定路径：${this.settings.binaryPath}`
+                : "未检测到系统 agy";
             this.pushStatus();
-            void this.rebindActiveAfterRestart();
-        } catch (error) {
-            if (this.disposed || gen !== this.connectGeneration || isAbortError(error)) {
-                return;
-            }
-            this.fail(withNetworkHint(error));
-        } finally {
-            if (this.connectAbort === abort) {
-                this.connectAbort = undefined;
-            }
+            void vscode.window.showWarningMessage(this.settings.binaryPath
+                ? `未找到指定的 Antigravity CLI：${this.settings.binaryPath}`
+                : "未在系统 PATH 或常见目录中找到 agy，请先安装系统 Antigravity CLI 或在设置中指定 magy.binaryPath");
+            return;
         }
+        this.runtimeInstalled = true;
+        this.runtimeBinary = installed.binary;
+        this.runtimeLabel = formatRuntimeLabel(installed);
+        this.stopProcess();
+        this.status = "connecting";
+        this.statusText = `已检测到 ${this.runtimeLabel}，正在连接`;
+        this.pushStatus();
+        void this.rebindActiveAfterRestart();
+        void vscode.window.showInformationMessage(`已检测到 Antigravity CLI (${this.runtimeLabel})：${installed.binary}`);
     }
 
     async setApiKey(): Promise<void> {
@@ -449,8 +404,9 @@ export class ChatController implements vscode.Disposable {
     }
 
     onWorkspaceFoldersChanged(): void {
-        this.cursorCache = undefined;
-        this.scheduleCursorWarmup(600);
+        this.cursorBridge.invalidate();
+        this.cursorBridge.scheduleWarmup(600);
+        void this.extensionBridge.refresh();
     }
 
     onSettingsChanged(): void {
@@ -458,8 +414,8 @@ export class ChatController implements vscode.Disposable {
         const prevSkip = this.isSkipPermissions();
         this.settings = readSettings();
         if (prev.cursorDataDir !== this.settings.cursorDataDir) {
-            this.cursorCache = undefined;
-            this.scheduleCursorWarmup(600);
+            this.cursorBridge.invalidate();
+            this.cursorBridge.scheduleWarmup(600);
         }
         const nextSkip = this.isSkipPermissions();
         if (nextSkip) {
@@ -503,10 +459,10 @@ export class ChatController implements vscode.Disposable {
 
     private async syncUninstalledAfterSettings(): Promise<void> {
         const installed = await this.runtime.inspectInstalled(this.settings.binaryPath || undefined);
-        if (installed && this.settings.binaryPath) {
+        if (installed) {
             this.runtimeInstalled = true;
             this.runtimeBinary = installed.binary;
-            this.runtimeLabel = "自定义路径";
+            this.runtimeLabel = formatRuntimeLabel(installed);
             void this.rebindActiveAfterRestart();
             return;
         }
@@ -598,13 +554,10 @@ export class ChatController implements vscode.Disposable {
         if (this.saveTimer) {
             clearTimeout(this.saveTimer);
         }
-        if (this.cursorWarmTimer) {
-            clearTimeout(this.cursorWarmTimer);
-        }
         if (this.quotaWarmTimer) {
             clearTimeout(this.quotaWarmTimer);
         }
-        this.cursorScanner.dispose();
+        this.cursorBridge.dispose();
         for (const waiter of this.permissionWaiters.values()) {
             waiter(null);
         }
@@ -627,6 +580,9 @@ export class ChatController implements vscode.Disposable {
                     return;
                 case "send":
                     await this.send(String(record.text ?? ""));
+                    return;
+                case "compactChat":
+                    await this.compactChat();
                     return;
                 case "removeAttachment":
                     this.draft = this.draft.filter((item) => item.id !== String(record.id ?? ""));
@@ -688,11 +644,14 @@ export class ChatController implements vscode.Disposable {
                 case "retry":
                     await this.retry();
                     return;
-                case "install":
-                    await this.installRuntime();
+                case "checkRuntime":
+                    await this.checkRuntime();
                     return;
                 case "startSetup":
-                    await this.startSetup(typeof record.proxy === "string" ? record.proxy : undefined);
+                    await this.startSetup(
+                        typeof record.binaryPath === "string" ? record.binaryPath : undefined,
+                        typeof record.proxy === "string" ? record.proxy : undefined,
+                    );
                     return;
                 case "moveView":
                     await vscode.commands.executeCommand("magy.moveView");
@@ -704,19 +663,59 @@ export class ChatController implements vscode.Disposable {
                     void this.refreshQuota(Boolean(record.force));
                     return;
                 case "openLink":
-                    await this.openLink(String(record.href ?? ""));
+                    await openChatLink(String(record.href ?? ""));
                     return;
                 case "openFile":
-                    await this.openFile(
+                    await openWorkspaceFile(
                         String(record.path ?? ""),
                         typeof record.line === "number" && Number.isFinite(record.line) ? record.line : undefined,
                     );
                     return;
                 case "revealPath":
-                    await this.revealPath(String(record.path ?? ""));
+                    await revealWorkspacePath(String(record.path ?? ""));
                     return;
                 case "addDroppedPaths":
                     await this.addDroppedPaths(Array.isArray(record.items) ? record.items : []);
+                    return;
+                case "refreshExtensions":
+                    void this.extensionBridge.refresh();
+                    return;
+                case "saveMcpServer":
+                    await this.extensionBridge.saveMcp(asRecord(record.server) as unknown as McpServerInput);
+                    return;
+                case "toggleMcpServer":
+                    await this.extensionBridge.toggleMcp(
+                        record.scope === "workspace" ? "workspace" : "global",
+                        String(record.name ?? ""),
+                        Boolean(record.enabled),
+                    );
+                    return;
+                case "deleteMcpServer":
+                    await this.extensionBridge.deleteMcp(
+                        record.scope === "workspace" ? "workspace" : "global",
+                        String(record.name ?? ""),
+                    );
+                    return;
+                case "openMcpConfig":
+                    await this.extensionBridge.openMcpConfig(record.scope === "workspace" ? "workspace" : "global");
+                    return;
+                case "saveSkill":
+                    await this.extensionBridge.saveSkill(asRecord(record.skill) as unknown as SkillInput);
+                    return;
+                case "loadSkillDetail":
+                    await this.extensionBridge.loadSkillDetail(String(record.id ?? ""));
+                    return;
+                case "toggleSkill":
+                    await this.extensionBridge.toggleSkill(String(record.id ?? ""), Boolean(record.enabled));
+                    return;
+                case "deleteSkill":
+                    await this.extensionBridge.deleteSkill(String(record.id ?? ""));
+                    return;
+                case "openSkillFile":
+                    await openWorkspaceFile(String(record.filePath ?? ""));
+                    return;
+                case "openSkillsConfig":
+                    await this.extensionBridge.openSkillsConfig(record.scope === "workspace" ? "workspace" : "global");
                     return;
                 default:
                     return;
@@ -732,24 +731,25 @@ export class ChatController implements vscode.Disposable {
     private async bootstrap(): Promise<void> {
         await this.current();
         this.ensureFallbackAuth();
+        void this.extensionBridge.refresh();
         const installed = await this.runtime.inspectInstalled(this.settings.binaryPath || undefined);
         if (!installed) {
             this.runtimeInstalled = false;
             this.runtimeBinary = "";
-            this.runtimeLabel = "未安装";
+            this.runtimeLabel = "未检测到";
             this.status = "setup";
-            this.statusText = "等待初始化";
+            this.statusText = "未检测到系统 agy";
             this.postSnapshot();
-            this.scheduleCursorWarmup(800);
+            this.cursorBridge.scheduleWarmup(800);
             return;
         }
         this.runtimeInstalled = true;
         this.runtimeBinary = installed.binary;
-        this.runtimeLabel = installed.managed ? `内置 ${installed.version}` : "自定义路径";
+        this.runtimeLabel = formatRuntimeLabel(installed);
         this.status = "connecting";
         this.statusText = "等待连接";
         this.postSnapshot();
-        this.scheduleCursorWarmup(800);
+        this.cursorBridge.scheduleWarmup(800);
         try {
             await this.ensureSession(await this.current());
         } catch (error) {
@@ -760,10 +760,22 @@ export class ChatController implements vscode.Disposable {
         }
     }
 
-    private async startSetup(rawProxy?: string): Promise<void> {
+    private async startSetup(rawBinaryPath?: string, rawProxy?: string): Promise<void> {
+        const cfg = vscode.workspace.getConfiguration("magy");
+        if (typeof rawBinaryPath === "string") {
+            const nextPath = rawBinaryPath.trim();
+            const currentPath = String(cfg.get("binaryPath", "") ?? "").trim();
+            if (nextPath !== currentPath) {
+                try {
+                    await this.writeSetting("binaryPath", nextPath);
+                } catch (error) {
+                    void vscode.window.showErrorMessage(`保存路径设置失败：${errorMessage(error)}`);
+                }
+                this.settings = readSettings();
+            }
+        }
         if (typeof rawProxy === "string") {
             const normalized = normalizeProxy(rawProxy);
-            const cfg = vscode.workspace.getConfiguration("magy");
             const currentExplicit = normalizeProxy(String(cfg.get("proxy", "") ?? ""));
             if (normalized !== currentExplicit) {
                 try {
@@ -776,7 +788,7 @@ export class ChatController implements vscode.Disposable {
         }
         this.stopProcess();
         this.status = "connecting";
-        this.statusText = "正在准备下载 Antigravity";
+        this.statusText = "正在检测系统 Antigravity CLI";
         this.pushStatus();
         try {
             await this.ensureSession(await this.current());
@@ -940,8 +952,16 @@ export class ChatController implements vscode.Disposable {
         if (!cleaned || /^https?:\/\//i.test(cleaned)) {
             return undefined;
         }
-        const resolved = await this.resolveLocalEntryUri(cleaned, true);
+        const resolved = await resolveLocalEntryUri(cleaned, true);
         return resolved;
+    }
+
+    async compactChat(): Promise<void> {
+        if (this.busy) {
+            return;
+        }
+        const chat = await this.current();
+        await this.runPrompt(chat, { chatId: chat.id, text: "/compact", attachments: [] }, true);
     }
 
     private async send(text: string): Promise<void> {
@@ -953,6 +973,16 @@ export class ChatController implements vscode.Disposable {
         if (!attachments.length && /^\/(usage|quota)$/i.test(trimmed)) {
             this.post({ type: "toggleUsage", open: true });
             void this.refreshQuota(true);
+            return;
+        }
+        if (!attachments.length && /^\/mcp$/i.test(trimmed)) {
+            this.post({ type: "toggleExtensions", tab: "mcp", open: true });
+            void this.extensionBridge.refresh();
+            return;
+        }
+        if (!attachments.length && /^\/skills?$/i.test(trimmed)) {
+            this.post({ type: "toggleExtensions", tab: "skills", open: true });
+            void this.extensionBridge.refresh();
             return;
         }
         this.draft = [];
@@ -1391,26 +1421,26 @@ export class ChatController implements vscode.Disposable {
             this.status = "connecting";
             this.statusText = connectLabel;
             this.pushStatus();
-            const network = this.network();
-            const info = await this.runtime.ensure({
-                proxy: network.proxy,
-                noProxy: network.noProxy,
-                binaryPath: this.settings.binaryPath,
-                signal: abort.signal,
-                onProgress: (text) => {
-                    if (this.disposed || gen !== this.connectGeneration) {
-                        return;
-                    }
-                    this.statusText = text;
-                    this.pushStatus();
-                },
-            });
+            let info: RuntimeInfo;
+            try {
+                info = await this.runtime.ensure({
+                    binaryPath: this.settings.binaryPath,
+                    signal: abort.signal,
+                });
+            } catch (error) {
+                if (!isAbortError(error)) {
+                    this.runtimeInstalled = false;
+                    this.runtimeBinary = "";
+                    this.runtimeLabel = "未检测到";
+                }
+                throw error;
+            }
             if (this.disposed || gen !== this.connectGeneration) {
                 throw createAbortError();
             }
             this.runtimeBinary = info.binary;
             this.runtimeInstalled = true;
-            this.runtimeLabel = info.managed ? `内置 ${info.version}` : `自定义路径`;
+            this.runtimeLabel = formatRuntimeLabel(info);
             const logFile = path.join(this.context.globalStorageUri.fsPath, "logs", "acp.log");
             await fs.mkdir(path.dirname(logFile), { recursive: true });
             const args = ["acp", "--log-file", logFile];
@@ -1491,6 +1521,7 @@ export class ChatController implements vscode.Disposable {
         }
         const connection = this.requireConnection();
         const cwd = workspaceCwd();
+        const mcpServers = await loadWorkspaceAcpMcpServers({ workspaceRoots: workspacePaths() }).catch(() => []);
         const isCurrentTarget = (): boolean => !this.deletedIds.has(chat.id)
             && (this.active?.id === chat.id || this.streamingChatId === chat.id);
         const runWithAuthRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -1512,7 +1543,7 @@ export class ChatController implements vscode.Disposable {
                 const resumed = await runWithAuthRetry(() => connection.request("session/resume", {
                     sessionId: chat.acpSessionId,
                     cwd,
-                    mcpServers: [],
+                    mcpServers,
                 }, 30000));
                 if (!isCurrentTarget()) {
                     return;
@@ -1548,7 +1579,7 @@ export class ChatController implements vscode.Disposable {
             }
         }
         try {
-            const created = await runWithAuthRetry(() => connection.request("session/new", { cwd, mcpServers: [] }, 30000));
+            const created = await runWithAuthRetry(() => connection.request("session/new", { cwd, mcpServers }, 30000));
             const sessionId = String(asRecord(created).sessionId ?? "");
             if (!sessionId) {
                 throw new Error("反重力没有返回会话编号");
@@ -1770,7 +1801,7 @@ export class ChatController implements vscode.Disposable {
                 this.quota.upgradeUri = tier.upgradeUri;
             }
             if (tierChanged) {
-                this.saveCachedQuota();
+                saveCachedQuota(this.context.globalState, this.quota);
             }
         }
         const record = asRecord(payload);
@@ -1825,190 +1856,6 @@ export class ChatController implements vscode.Disposable {
             }
             this.options = next;
         }
-    }
-
-    private scheduleCursorWarmup(delayMs = 800): void {
-        if (this.disposed) {
-            return;
-        }
-        if (this.cursorWarmTimer) {
-            clearTimeout(this.cursorWarmTimer);
-        }
-        this.cursorWarmTimer = setTimeout(() => {
-            this.cursorWarmTimer = undefined;
-            if (!this.disposed) {
-                void this.warmCursorConversations(false);
-            }
-        }, delayMs);
-    }
-
-    private warmCursorConversations(force = false): Promise<CursorCache> {
-        const userDir = this.settings.cursorDataDir || "";
-        const folders = workspacePaths();
-        const key = [userDir, ...folders].join("\0");
-        if (!force && this.cursorCache && this.cursorCache.key === key) {
-            return Promise.resolve(this.cursorCache);
-        }
-        if (!force && this.cursorWarmPromise && this.cursorWarmKey === key) {
-            return this.cursorWarmPromise;
-        }
-        this.cursorWarmKey = key;
-        const run = (async (): Promise<CursorCache> => {
-            try {
-                const result = await this.cursorScanner.discover({
-                    userDir: userDir || undefined,
-                    workspacePaths: folders,
-                    all: true,
-                });
-                for (const warning of result.warnings) {
-                    this.output.appendLine(warning);
-                }
-                const cache: CursorCache = {
-                    key,
-                    conversations: result.conversations,
-                    warnings: result.warnings,
-                    fetchedAt: Date.now(),
-                };
-                if (!this.disposed && [this.settings.cursorDataDir || "", ...workspacePaths()].join("\0") === key) {
-                    this.cursorCache = cache;
-                }
-                return cache;
-            } catch (error) {
-                return {
-                    key,
-                    conversations: [],
-                    warnings: [errorMessage(error)],
-                    fetchedAt: Date.now(),
-                };
-            }
-        })().finally(() => {
-            if (this.cursorWarmPromise === run) {
-                this.cursorWarmPromise = undefined;
-            }
-        });
-        this.cursorWarmPromise = run;
-        return run;
-    }
-
-    private async pickConversation(): Promise<CursorConversationSummary | undefined> {
-        const quickPick = vscode.window.createQuickPick<CursorPickItem>();
-        quickPick.matchOnDescription = true;
-        quickPick.matchOnDetail = true;
-        const refreshButton: vscode.QuickInputButton = {
-            iconPath: new vscode.ThemeIcon("refresh"),
-            tooltip: "刷新 Cursor 对话列表",
-        };
-        quickPick.buttons = [refreshButton];
-
-        let showAll = false;
-        let closed = false;
-        let settled = false;
-        let latestCache: CursorCache | undefined;
-
-        const applyCache = (cache: CursorCache): void => {
-            if (closed) {
-                return;
-            }
-            latestCache = cache;
-            const workspaceItems = cache.conversations.filter((item) => item.inWorkspace);
-            if (!showAll && !workspaceItems.length && cache.conversations.length) {
-                showAll = true;
-            }
-            const visible = showAll ? cache.conversations : workspaceItems;
-            const picks: CursorPickItem[] = visible.map((item) => ({
-                label: item.title,
-                description: [item.mode, formatTime(item.updatedAt)].filter(Boolean).join(" · "),
-                detail: `${item.source === "composer" ? "Cursor 对话" : "Agent 记录"}${item.project ? ` · ${item.project}` : ""}${item.inWorkspace ? "" : " · 其他项目"}`,
-                summary: item,
-            }));
-            if (!showAll && cache.conversations.length > workspaceItems.length) {
-                picks.push({
-                    label: "$(list-selection) 显示其他项目的对话",
-                    description: `共 ${cache.conversations.length} 条`,
-                    toggleAll: true,
-                });
-            } else if (showAll && workspaceItems.length > 0) {
-                picks.push({
-                    label: "$(folder) 仅显示当前工作区对话",
-                    description: `${workspaceItems.length} 条`,
-                    toggleWorkspace: true,
-                });
-            }
-            quickPick.busy = false;
-            quickPick.title = showAll ? "引入 Cursor 对话（本机）" : "引入 Cursor 对话";
-            quickPick.placeholder = picks.length
-                ? "选择要引入的 Cursor 对话（可输入过滤）"
-                : (cache.warnings[0] ?? "没有找到 Cursor 对话");
-            quickPick.items = picks;
-        };
-
-        return new Promise<CursorConversationSummary | undefined>((resolve) => {
-            const finish = (result: CursorConversationSummary | undefined): void => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                closed = true;
-                quickPick.dispose();
-                resolve(result);
-            };
-
-            quickPick.onDidTriggerButton(async (button) => {
-                if (button !== refreshButton || closed) {
-                    return;
-                }
-                quickPick.busy = true;
-                quickPick.placeholder = "正在刷新 Cursor 对话...";
-                const fresh = await this.warmCursorConversations(true);
-                applyCache(fresh);
-            });
-
-            quickPick.onDidAccept(() => {
-                const selected = quickPick.selectedItems[0];
-                if (!selected) {
-                    return;
-                }
-                if (selected.toggleAll) {
-                    showAll = true;
-                    quickPick.value = "";
-                    if (latestCache) {
-                        applyCache(latestCache);
-                    }
-                    return;
-                }
-                if (selected.toggleWorkspace) {
-                    showAll = false;
-                    quickPick.value = "";
-                    if (latestCache) {
-                        applyCache(latestCache);
-                    }
-                    return;
-                }
-                if (selected.summary) {
-                    finish(selected.summary);
-                }
-            });
-
-            quickPick.onDidHide(() => {
-                finish(undefined);
-            });
-
-            const key = [this.settings.cursorDataDir || "", ...workspacePaths()].join("\0");
-            if (this.cursorCache && this.cursorCache.key === key) {
-                applyCache(this.cursorCache);
-                quickPick.show();
-                return;
-            }
-
-            quickPick.title = "引入 Cursor 对话";
-            quickPick.placeholder = "正在后台读取 Cursor 对话...";
-            quickPick.busy = true;
-            quickPick.items = [];
-            quickPick.show();
-            void this.warmCursorConversations(false).then((cache) => {
-                applyCache(cache);
-            });
-        });
     }
 
     private async current(): Promise<ChatRecord> {
@@ -2114,12 +1961,22 @@ export class ChatController implements vscode.Disposable {
         const existing = chat.messages.find((item) => item.id === id);
         const rawTitle = typeof update.title === "string" && update.title.trim() ? update.title.trim() : undefined;
         const nextStatus = typeof update.status === "string" ? update.status : (existing?.status ?? (fresh ? "in_progress" : undefined));
+        const roots = workspacePaths();
         const diffs = extractDiffs(update.content);
-        const finalDiffs = diffs.length ? diffs.map((d) => ({ ...d, path: toDisplayPath(d.path) })) : existing?.diffs;
-        const body = toolBody(update, finalDiffs);
+        const finalDiffs = diffs.length ? diffs.map((d) => ({ ...d, path: toDisplayPath(d.path, roots) })) : existing?.diffs;
+        const body = toolBody(update, finalDiffs, roots);
         const mergedText = body.hasBody || fresh ? clip(body.text, 20000) : existing?.text ?? "";
         const kind = inferToolKind(update, existing?.kind, rawTitle, finalDiffs, mergedText);
-        const formatted = formatToolSummary(kind, rawTitle ?? existing?.title ?? String(update.name ?? "工具"), update.rawInput, finalDiffs, mergedText, existing, body.exitCode);
+        const formatted = formatToolSummary(
+            kind,
+            rawTitle ?? existing?.title ?? String(update.name ?? "工具"),
+            update.rawInput,
+            finalDiffs,
+            mergedText,
+            roots,
+            existing,
+            body.exitCode,
+        );
         const now = Date.now();
         const startedAt = existing?.startedAt ?? now;
         const finished = nextStatus === "completed" || nextStatus === "failed" || nextStatus === "cancelled";
@@ -2281,105 +2138,29 @@ export class ChatController implements vscode.Disposable {
     }
 
     private recordContextUsage(chat: ChatRecord, used: number, size: number): void {
-        const stats = ensureChatTokenStats(chat);
-        stats.contextUsed = Math.max(0, Math.round(used));
-        stats.contextSize = Math.max(0, Math.round(size));
-        stats.updatedAt = Date.now();
+        applyContextUsage(chat, used, size);
         this.scheduleSave(chat);
     }
 
-    private recordTurnUsage(chat: ChatRecord, turnUsage: TokenUsage): void {
-        const stats = ensureChatTokenStats(chat);
-        stats.total = mergeTokenUsage(stats.total, turnUsage);
-        stats.lastTurn = turnUsage;
-        stats.turns += 1;
-        if (stats.contextUsed === 0 && turnUsage.totalTokens > 0) {
-            stats.contextUsed = turnUsage.totalTokens;
+    private currentModelInfo(): { modelId?: string; modelName?: string } {
+        const opt = this.options.find((item) => item.id === "model" || item.category === "model");
+        if (!opt) {
+            return {};
         }
-        stats.updatedAt = Date.now();
+        const selected = opt.options.find((choice) => choice.value === opt.current);
+        return {
+            modelId: opt.current || undefined,
+            modelName: selected?.name || opt.current || undefined,
+        };
+    }
+
+    private recordTurnUsage(chat: ChatRecord, turnUsage: TokenUsage): void {
+        applyTurnUsage(chat, turnUsage, this.currentModelInfo());
         if (this.status === "ready" && this.active?.id === chat.id) {
             this.statusText = this.readyLabel();
         }
         this.scheduleSave(chat);
         this.pushStatus();
-    }
-
-    private loadCachedQuota(): QuotaStateView {
-        const raw = asRecord(this.context.globalState.get(CACHED_QUOTA_KEY));
-        const fetchedAt = typeof raw.fetchedAt === "number" && Number.isFinite(raw.fetchedAt) ? raw.fetchedAt : undefined;
-        const description = typeof raw.description === "string" && raw.description ? raw.description : undefined;
-        const remainingCredits = typeof raw.remainingCredits === "number" && Number.isFinite(raw.remainingCredits)
-            ? raw.remainingCredits
-            : undefined;
-        const upgradeUri = typeof raw.upgradeUri === "string" && raw.upgradeUri ? raw.upgradeUri : undefined;
-        const rawTier = asRecord(raw.tier);
-        const tier: AccountTierView | undefined = typeof rawTier.name === "string" && rawTier.name
-            ? {
-                id: typeof rawTier.id === "string" ? rawTier.id : "",
-                name: rawTier.name,
-                upgradeUri: typeof rawTier.upgradeUri === "string" && rawTier.upgradeUri ? rawTier.upgradeUri : undefined,
-            }
-            : undefined;
-        const groups: QuotaGroupView[] = [];
-        if (Array.isArray(raw.groups)) {
-            for (const entry of raw.groups) {
-                const g = asRecord(entry);
-                const name = typeof g.name === "string" ? g.name : "";
-                if (!name) {
-                    continue;
-                }
-                const buckets: QuotaBucketView[] = [];
-                if (Array.isArray(g.buckets)) {
-                    for (const bEntry of g.buckets) {
-                        const b = asRecord(bEntry);
-                        const bName = typeof b.name === "string" ? b.name : "";
-                        const bId = typeof b.id === "string" ? b.id : bName;
-                        const remainingFraction = typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction)
-                            ? Math.min(1, Math.max(0, b.remainingFraction))
-                            : 0;
-                        if (!bName && !bId) {
-                            continue;
-                        }
-                        buckets.push({
-                            id: bId || bName,
-                            name: bName || bId,
-                            window: typeof b.window === "string" ? b.window : "",
-                            remainingFraction,
-                            resetTime: typeof b.resetTime === "string" && b.resetTime ? b.resetTime : undefined,
-                            description: typeof b.description === "string" && b.description ? b.description : undefined,
-                        });
-                    }
-                }
-                groups.push({
-                    name,
-                    description: typeof g.description === "string" && g.description ? g.description : undefined,
-                    buckets,
-                });
-            }
-        }
-        return {
-            loading: false,
-            fetchedAt,
-            tier,
-            description,
-            groups,
-            remainingCredits,
-            upgradeUri,
-        };
-    }
-
-    private saveCachedQuota(): void {
-        if (!this.quota.fetchedAt && !this.quota.groups.length && !this.quota.tier) {
-            return;
-        }
-        void this.context.globalState.update(CACHED_QUOTA_KEY, {
-            fetchedAt: this.quota.fetchedAt,
-            tier: this.quota.tier,
-            description: this.quota.description,
-            groups: this.quota.groups,
-            remainingCredits: this.quota.remainingCredits,
-            upgradeUri: this.quota.upgradeUri,
-        });
     }
 
     private scheduleInitialQuotaWarmup(): void {
@@ -2440,17 +2221,15 @@ export class ChatController implements vscode.Disposable {
         };
         this.pushStatus();
         try {
-            const network = this.network();
-            let binary = this.settings.binaryPath || this.runtimeBinary;
+            let binary = this.runtimeBinary;
             if (!binary) {
                 const info = await this.runtime.ensure({
-                    proxy: network.proxy,
-                    noProxy: network.noProxy,
                     binaryPath: this.settings.binaryPath,
                 });
                 binary = info.binary;
                 this.runtimeBinary = info.binary;
-                this.runtimeLabel = info.managed ? `内置 ${info.version}` : "自定义路径";
+                this.runtimeInstalled = true;
+                this.runtimeLabel = formatRuntimeLabel(info);
             }
             const apiKey = await this.context.secrets.get(API_KEY_SECRET) || await this.context.secrets.get(LEGACY_API_KEY_SECRET);
             const cwd = workspaceCwd();
@@ -2469,7 +2248,7 @@ export class ChatController implements vscode.Disposable {
                 groups: usage.groups,
                 upgradeUri: this.quota.upgradeUri ?? this.quota.tier?.upgradeUri,
             };
-            this.saveCachedQuota();
+            saveCachedQuota(this.context.globalState, this.quota);
             this.pushStatus();
             void this.enqueueQuotaCli(() => fetchCreditsQuota({ binary, cwd, env }).catch(() => undefined))
                 .then((credits) => {
@@ -2484,7 +2263,7 @@ export class ChatController implements vscode.Disposable {
                         remainingCredits: credits.remainingCredits ?? this.quota.remainingCredits,
                         upgradeUri: credits.upgradeUri ?? this.quota.upgradeUri,
                     };
-                    this.saveCachedQuota();
+                    saveCachedQuota(this.context.globalState, this.quota);
                     this.pushStatus();
                 });
         } catch (error) {
@@ -2499,6 +2278,22 @@ export class ChatController implements vscode.Disposable {
             };
             this.output.appendLine(`查询剩余用量失败：${message}`);
             this.pushStatus();
+        }
+    }
+
+    private applyExtensionChange(reason: string): void {
+        if (!this.runtimeInstalled || this.status === "setup" || this.status === "auth") {
+            return;
+        }
+        if (this.busy) {
+            this.restartAfterTurn = true;
+            this.statusText = `${reason}，当前回合结束后重连生效`;
+            this.pushStatus();
+            return;
+        }
+        if (this.connection && this.initialized) {
+            this.stopProcess();
+            void this.rebindActiveAfterRestart();
         }
     }
 
@@ -2525,139 +2320,6 @@ export class ChatController implements vscode.Disposable {
             return;
         }
         chat.title = titleFrom(outgoing.text || outgoing.attachments[0]?.fileName || "选中内容");
-    }
-
-    private async openLink(href: string): Promise<void> {
-        if (/^https?:\/\//i.test(href)) {
-            await vscode.env.openExternal(vscode.Uri.parse(href));
-            return;
-        }
-        if (/^file:\/\//i.test(href)) {
-            try {
-                const parsed = vscode.Uri.parse(href);
-                const lineMatch = /^L(\d+)(?:-L?\d+)?$/i.exec(parsed.fragment || "");
-                const cleanUri = parsed.with({ fragment: "" });
-                const doc = await vscode.workspace.openTextDocument(cleanUri);
-                const editor = await vscode.window.showTextDocument(doc, { preview: true });
-                if (lineMatch) {
-                    const line = Math.max(0, Number.parseInt(lineMatch[1], 10) - 1);
-                    const pos = new vscode.Position(line, 0);
-                    editor.selection = new vscode.Selection(pos, pos);
-                    editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
-                }
-            } catch {
-                // Ignore broken local links
-            }
-            return;
-        }
-        if (href.trim()) {
-            await this.openFile(href);
-        }
-    }
-
-    private async openFile(rawPath: string, rawLine?: number): Promise<void> {
-        const trimmed = rawPath.trim();
-        if (!trimmed) {
-            return;
-        }
-        if (/^https?:\/\//i.test(trimmed) || /^file:\/\//i.test(trimmed)) {
-            await this.openLink(trimmed);
-            return;
-        }
-        let target = trimmed.replace(/^\/([A-Za-z]:[\\/])/, "$1");
-        let lineNum = typeof rawLine === "number" && rawLine > 0 ? Math.floor(rawLine) : undefined;
-        const suffixMatch = /^(.*?):(\d+)(?:-\d+)?(?::\d+)?$/.exec(target) || /^(.*?)#L(\d+)(?:-L?\d+)?$/i.exec(target);
-        if (suffixMatch && suffixMatch[1] && !/^[A-Za-z]$/.test(suffixMatch[1])) {
-            target = suffixMatch[1];
-            if (!lineNum) {
-                lineNum = Number.parseInt(suffixMatch[2], 10);
-            }
-        }
-
-        const resolvedUri = await this.resolveLocalFileUri(target);
-        if (!resolvedUri) {
-            return;
-        }
-        try {
-            const doc = await vscode.workspace.openTextDocument(resolvedUri);
-            const editor = await vscode.window.showTextDocument(doc, { preview: true });
-            if (lineNum && lineNum > 0) {
-                const lineIndex = Math.min(Math.max(0, lineNum - 1), Math.max(0, doc.lineCount - 1));
-                const pos = new vscode.Position(lineIndex, 0);
-                editor.selection = new vscode.Selection(pos, pos);
-                editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
-            }
-        } catch {
-            // Ignore unreadable or binary files if openTextDocument rejects
-        }
-    }
-
-    private async revealPath(rawPath: string): Promise<void> {
-        const trimmed = rawPath.trim().replace(/^\/([A-Za-z]:[\\/])/, "$1");
-        if (!trimmed) {
-            return;
-        }
-        const uri = /^file:\/\//i.test(trimmed)
-            ? vscode.Uri.parse(trimmed)
-            : await this.resolveLocalEntryUri(trimmed, true);
-        if (!uri) {
-            return;
-        }
-        try {
-            await vscode.commands.executeCommand("revealInExplorer", uri);
-        } catch {
-            // Ignore if explorer reveal fails
-        }
-    }
-
-    private async resolveLocalFileUri(target: string): Promise<vscode.Uri | undefined> {
-        return this.resolveLocalEntryUri(target, false);
-    }
-
-    private async resolveLocalEntryUri(target: string, allowDirectory: boolean): Promise<vscode.Uri | undefined> {
-        const candidates: string[] = [];
-        const normalized = target.replace(/\\/g, "/").replace(/^\.\//, "");
-        if (path.isAbsolute(target)) {
-            candidates.push(target);
-        }
-        for (const root of workspacePaths()) {
-            candidates.push(path.resolve(root, target));
-            const rootName = path.basename(root);
-            if (rootName && normalized.startsWith(`${rootName}/`)) {
-                candidates.push(path.resolve(root, normalized.slice(rootName.length + 1)));
-            }
-        }
-        for (const candidate of candidates) {
-            try {
-                const stat = await fs.stat(candidate);
-                if (stat.isFile() || (allowDirectory && stat.isDirectory())) {
-                    return vscode.Uri.file(candidate);
-                }
-            } catch {
-                // Continue probing next candidate
-            }
-        }
-        if (allowDirectory) {
-            return undefined;
-        }
-        const cleanPattern = normalized.replace(/^\/+/, "");
-        if (cleanPattern && !cleanPattern.includes("..")) {
-            try {
-                const matches = await vscode.workspace.findFiles(cleanPattern, "**/node_modules/**", 1);
-                if (matches.length) {
-                    return matches[0];
-                }
-                if (!cleanPattern.includes("/")) {
-                    const deep = await vscode.workspace.findFiles(`**/${cleanPattern}`, "**/node_modules/**", 1);
-                    if (deep.length) {
-                        return deep[0];
-                    }
-                }
-            } catch {
-                // Ignore invalid glob patterns
-            }
-        }
-        return undefined;
     }
 
     private viewState(): ViewState {
@@ -2698,6 +2360,7 @@ export class ChatController implements vscode.Disposable {
             commands: withBuiltinCommands(this.commands),
             tokenStats: chat?.tokenStats,
             quota: this.quota,
+            extensions: this.extensionBridge.currentState(),
             settings: {
                 proxy: explicitProxy,
                 effectiveProxy: this.network().proxy,
@@ -2774,6 +2437,14 @@ export class ChatController implements vscode.Disposable {
     }
 }
 
+function formatRuntimeLabel(info: RuntimeInfo): string {
+    const prefix = info.source === "custom" ? "自定义" : "系统";
+    if (info.version && info.version !== "自定义" && info.version !== "系统") {
+        return `${prefix} ${info.version}`;
+    }
+    return info.source === "custom" ? "自定义路径" : "系统 CLI";
+}
+
 function pickAutoApproveOption(options: unknown[]): string | null {
     const list = options.map((item) => {
         const record = asRecord(item);
@@ -2802,10 +2473,6 @@ function googleOnly(methods: AuthMethodView[]): AuthMethodView[] {
     return google ? [google] : [];
 }
 
-function fromTranscript(message: TranscriptMessage): StoredMessage {
-    return blankMessage(message.role, message.text, { title: message.title, imported: true });
-}
-
 function userMessage(outgoing: Outgoing): StoredMessage {
     return blankMessage("user", outgoing.text, {
         attachments: outgoing.attachments.length ? outgoing.attachments : undefined,
@@ -2814,413 +2481,4 @@ function userMessage(outgoing: Outgoing): StoredMessage {
 
 function attachmentKey(attachment: CodeAttachment): string {
     return `${attachment.kind ?? "selection"}:${attachment.relativePath}:${attachment.startLine}:${attachment.endLine}:${attachment.text}`;
-}
-
-function toTranscript(message: StoredMessage): TranscriptMessage {
-    return { role: message.role, text: message.text, title: message.title };
-}
-
-function toolBody(update: Record<string, unknown>, diffs?: ToolDiff[]): { text: string; hasBody: boolean; exitCode?: number } {
-    const parts: string[] = [];
-    let exitCode: number | undefined;
-    const content = contentTextWithoutDiff(update.content).trim();
-    if (content) {
-        parts.push(content);
-    }
-    if (!content && !diffs?.length && Array.isArray(update.locations)) {
-        const paths = update.locations.map((item) => asRecord(item).path).filter((item): item is string => typeof item === "string");
-        if (paths.length) {
-            parts.push(paths.map(toDisplayPath).join("\n"));
-        }
-    }
-    if (!content && !diffs?.length && update.rawInput) {
-        const cmdLine = extractCommandInput(update.rawInput);
-        if (cmdLine) {
-            parts.push(`$ ${cmdLine}`);
-        } else {
-            parts.push(clip(JSON.stringify(update.rawInput, null, 2), 1500));
-        }
-    }
-    if (update.rawOutput !== undefined) {
-        const extracted = unwrapRawOutput(update.rawOutput);
-        if (extracted.exitCode !== undefined) {
-            exitCode = extracted.exitCode;
-        }
-        if (extracted.text) {
-            const joined = parts.join("\n");
-            if (!joined.includes(extracted.text)) {
-                parts.push(clip(extracted.text, 4000));
-            }
-        }
-    }
-    return { text: parts.join("\n"), hasBody: parts.length > 0 || Boolean(diffs?.length), exitCode };
-}
-
-function extractCommandInput(rawInput: unknown): string {
-    const input = asRecord(rawInput);
-    for (const key of ["CommandLine", "commandLine", "command", "cmd", "script"]) {
-        const value = input[key];
-        if (typeof value === "string" && value.trim()) {
-            return value.trim();
-        }
-    }
-    return "";
-}
-
-function unwrapRawOutput(rawOutput: unknown): { text: string; exitCode?: number } {
-    if (rawOutput === undefined || rawOutput === null) {
-        return { text: "" };
-    }
-    let obj: Record<string, unknown> | undefined;
-    if (typeof rawOutput === "string") {
-        const trimmed = rawOutput.trim();
-        if (!trimmed || trimmed === "undefined") {
-            return { text: "" };
-        }
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-            try {
-                const parsed = JSON.parse(trimmed);
-                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                    obj = parsed as Record<string, unknown>;
-                }
-            } catch {
-                // Keep raw string
-            }
-        }
-        if (!obj) {
-            return { text: rawOutput.replace(/\r\n/g, "\n").trimEnd() };
-        }
-    } else if (typeof rawOutput === "object" && !Array.isArray(rawOutput)) {
-        obj = rawOutput as Record<string, unknown>;
-    }
-    if (obj) {
-        const exitRaw = obj.exitCode ?? obj.exit_code ?? obj.code;
-        const exitCode = typeof exitRaw === "number" && Number.isFinite(exitRaw) ? exitRaw : undefined;
-        const chunks: string[] = [];
-        for (const key of ["stdout", "output", "content", "text", "result"]) {
-            const val = obj[key];
-            if (typeof val === "string" && val.trim()) {
-                chunks.push(val.replace(/\r\n/g, "\n").trimEnd());
-            }
-        }
-        if (typeof obj.stderr === "string" && obj.stderr.trim()) {
-            chunks.push(obj.stderr.replace(/\r\n/g, "\n").trimEnd());
-        }
-        if (chunks.length) {
-            return { text: chunks.join("\n"), exitCode };
-        }
-        if (Object.keys(obj).every((k) => k === "exitCode" || k === "exit_code" || k === "code")) {
-            return { text: "", exitCode };
-        }
-    }
-    const serialized = JSON.stringify(rawOutput, null, 2);
-    return { text: serialized && serialized !== "undefined" ? serialized : "" };
-}
-
-function contentTextWithoutDiff(content: unknown): string {
-    if (Array.isArray(content)) {
-        return content.filter((item) => asRecord(item).type !== "diff").map((item) => contentText(item)).join("");
-    }
-    if (asRecord(content).type === "diff") {
-        return "";
-    }
-    return contentText(content);
-}
-
-function toDisplayPath(raw: string): string {
-    const cleaned = raw.replace(/^\/([A-Za-z]:[\\/])/, "$1");
-    const roots = workspacePaths();
-    for (const root of roots) {
-        const rel = path.relative(path.resolve(root), path.resolve(cleaned));
-        if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-            return rel.replace(/\\/g, "/");
-        }
-    }
-    return cleaned.replace(/\\/g, "/");
-}
-
-function inferToolKind(
-    update: Record<string, unknown>,
-    existingKind: string | undefined,
-    rawTitle: string | undefined,
-    diffs: ToolDiff[] | undefined,
-    text: string,
-): string {
-    if (typeof update.kind === "string" && update.kind && update.kind !== "other") {
-        return update.kind;
-    }
-    if (diffs?.length) {
-        return "edit";
-    }
-    if (existingKind && existingKind !== "other") {
-        return existingKind;
-    }
-    const title = rawTitle || "";
-    if (/^File\s+/i.test(title) || /^Read\b/i.test(title)) {
-        return "read";
-    }
-    if (/^(Glob|Grep|Find|Search)\b/i.test(title)) {
-        return "search";
-    }
-    if (/^(Shell|Bash|PowerShell|Command|Run\s+command)\b/i.test(title) || /^Created At:/m.test(text) || /^Command exited/m.test(text)) {
-        return "execute";
-    }
-    if (typeof update.kind === "string" && update.kind) {
-        return update.kind;
-    }
-    return "tool";
-}
-
-function formatToolSummary(
-    kind: string,
-    rawTitle: string,
-    rawInput: unknown,
-    diffs: ToolDiff[] | undefined,
-    bodyText: string,
-    existing?: StoredMessage,
-    rawExitCode?: number,
-): { title: string; detail?: string; text: string; filePath?: string; line?: number } {
-    const input = asRecord(rawInput);
-    if (kind === "edit" && diffs?.length) {
-        const first = diffs[0];
-        const name = path.basename(first.path) || first.path;
-        const extra = diffs.length > 1 ? ` 等 ${diffs.length} 个文件` : "";
-        let add = 0;
-        let del = 0;
-        for (const d of diffs) {
-            const counts = countDiffLines(d.oldText, d.newText);
-            add += counts.add;
-            del += counts.del;
-        }
-        const stat = (add || del) ? `+${add} -${del}` : undefined;
-        return {
-            title: `编辑 ${name}${extra}`,
-            detail: stat || toDisplayPath(first.path),
-            text: bodyText,
-            filePath: toDisplayPath(first.path),
-        };
-    }
-
-    if (kind === "read") {
-        const fileMatch = /^File\s+(.+)$/i.exec(rawTitle);
-        const pathCandidate = fileMatch?.[1] || (typeof input.Path === "string" ? input.Path : "") || (typeof input.path === "string" ? input.path : "");
-        if (pathCandidate) {
-            const rel = toDisplayPath(pathCandidate);
-            const name = path.basename(rel) || rel;
-            const startLine = Number(input.StartLine ?? input.startLine ?? input.line ?? 0);
-            const endLine = Number(input.EndLine ?? input.endLine ?? 0);
-            const range = startLine && endLine ? `:${startLine}-${endLine}` : startLine ? `:${startLine}` : "";
-            const stripped = stripRedundantPathJson(bodyText, pathCandidate);
-            return {
-                title: `读取 ${name}${range}`,
-                detail: rel !== name ? rel : (existing?.detail || undefined),
-                text: stripped,
-                filePath: rel,
-                line: startLine > 0 ? startLine : undefined,
-            };
-        }
-    }
-
-    if (kind === "execute") {
-        const cleanedRawTitle = rawTitle.replace(/^Run\s+command\s+/i, "").trim();
-        const inputCmd = extractCommandInput(rawInput);
-        const cmd = inputCmd || (cleanedRawTitle && !/^运行命令|^执行命令/.test(cleanedRawTitle)
-            ? cleanedRawTitle
-            : (existing?.title && !/^运行命令|^执行命令/.test(existing.title) ? existing.title : ""));
-        const parsed = parseCommandOutput(bodyText);
-        const exitCode = parsed.exitCode ?? rawExitCode;
-        const compactCmd = cmd.replace(/\s+/g, " ").trim();
-        const detailParts: string[] = [];
-        if (exitCode !== undefined) {
-            detailParts.push(`退出 ${exitCode}`);
-        }
-        if (parsed.durationSec !== undefined) {
-            detailParts.push(`${parsed.durationSec}s`);
-        }
-        let cleanBody = bodyText;
-        if (parsed.output !== undefined) {
-            cleanBody = cmd ? `$ ${cmd}\n\n${parsed.output}` : parsed.output;
-        } else if (cmd && bodyText && !bodyText.startsWith("$ ")) {
-            cleanBody = `$ ${cmd}\n\n${bodyText}`;
-        } else if (cmd && !bodyText) {
-            cleanBody = `$ ${cmd}`;
-        }
-        return {
-            title: compactCmd || "运行命令",
-            detail: detailParts.length ? detailParts.join(" · ") : undefined,
-            text: cleanBody,
-        };
-    }
-
-    return {
-        title: /^ask_question$/i.test(rawTitle) ? "交互式问答" : rawTitle,
-        detail: existing?.detail,
-        text: bodyText,
-    };
-}
-
-function stripRedundantPathJson(text: string, pathCandidate: string): string {
-    const trimmed = text.trim();
-    if (!trimmed) {
-        return "";
-    }
-    const lines = trimmed.split(/\r?\n/);
-    const first = lines[0]?.trim() || "";
-    const rest = lines.slice(1).join("\n").trim();
-    const jsonCandidate = first === pathCandidate || first.startsWith("/") ? rest : trimmed;
-    if (jsonCandidate.startsWith("{") && jsonCandidate.endsWith("}")) {
-        try {
-            const parsed = asRecord(JSON.parse(jsonCandidate));
-            const keys = Object.keys(parsed);
-            if (keys.length && keys.every((k) => k === "Path" || k === "StartLine" || k === "EndLine" || k === "path" || k === "line" || k === "limit")) {
-                return "";
-            }
-        } catch {
-            // Keep original text if not simple metadata JSON
-        }
-    }
-    return text;
-}
-
-function parseCommandOutput(text: string): { exitCode?: number; durationSec?: string; output?: string } {
-    if (!text) {
-        return {};
-    }
-    const createdMatch = /^Created At:\s*(.+)$/m.exec(text);
-    const completedMatch = /^Completed At:\s*(.+)$/m.exec(text);
-    const exitMatch = /^Command exited with code (-?\d+)\.?$/m.exec(text);
-    const outMarker = /\r?\nCommand output:\r?\n([\s\S]*)$/.exec(text);
-    if (!createdMatch && !completedMatch && !exitMatch && !outMarker) {
-        return {};
-    }
-    let durationSec: string | undefined;
-    if (createdMatch && completedMatch) {
-        const start = Date.parse(createdMatch[1].trim());
-        const end = Date.parse(completedMatch[1].trim());
-        if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
-            const sec = (end - start) / 1000;
-            durationSec = sec < 10 ? sec.toFixed(1) : String(Math.round(sec));
-        }
-    }
-    const exitCode = exitMatch ? Number.parseInt(exitMatch[1], 10) : undefined;
-    const output = outMarker ? outMarker[1].replace(/^\r?\n+/, "").trimEnd() : "";
-    return { exitCode, durationSec, output };
-}
-
-function ensureChatTokenStats(chat: ChatRecord): ChatTokenStats {
-    if (!chat.tokenStats) {
-        chat.tokenStats = {
-            contextUsed: 0,
-            contextSize: 0,
-            total: emptyTokenUsage(),
-            turns: 0,
-        };
-    }
-    return chat.tokenStats;
-}
-
-function withBuiltinCommands(commands: CommandView[]): CommandView[] {
-    if (commands.some((item) => item.name.toLowerCase() === "usage")) {
-        return commands;
-    }
-    return [...commands, BUILTIN_USAGE_COMMAND];
-}
-
-function formatTokenCount(n: number): string {
-    if (n >= 1_000_000) {
-        return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-    }
-    if (n >= 100_000) {
-        return `${Math.round(n / 1_000)}k`;
-    }
-    if (n >= 1_000) {
-        return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
-    }
-    return String(Math.max(0, Math.round(n)));
-}
-
-function formatUsage(used: number, size: number): string {
-    const pct = Math.min(100, Math.round((used / size) * 100));
-    return `${formatTokenCount(used)}/${formatTokenCount(size)} (${pct}%)`;
-}
-
-function stopLabel(stopReason: string): string {
-    switch (stopReason) {
-        case "cancelled":
-            return "已取消";
-        case "max_tokens":
-            return "达到输出长度上限";
-        case "max_requests":
-        case "max_turn_requests":
-            return "达到请求次数上限";
-        case "refusal":
-            return "模型拒绝了该请求";
-        default:
-            return "";
-    }
-}
-
-function formatTime(value: number): string {
-    if (!value) {
-        return "";
-    }
-    return new Date(value).toLocaleString();
-}
-
-function htmlFor(webview: vscode.Webview, extensionUri: vscode.Uri): string {
-    const nonce = randomUUID().replace(/-/g, "");
-    const script = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, "out", "webview", "ui.js"));
-    const style = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, "media", "chat-ui.css"));
-    const csp = webview.cspSource;
-    return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${csp}; script-src 'nonce-${nonce}' ${csp};">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="${style}?v=${Date.now()}">
-<title>MAGY</title>
-</head>
-<body>
-<header class="bar">
-  <div class="brand">
-    <span class="mark" aria-hidden="true"></span>
-    <span class="brand-name">MAGY</span>
-  </div>
-  <div class="bar-actions">
-    <button id="history" class="tool" type="button" title="历史对话"><svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M5.81836 6.72729V14H13.0911" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 24C4 35.0457 12.9543 44 24 44C35.0457 44 44 35.0457 44 24C44 12.9543 35.0457 4 24 4C16.598 4 10.1351 8.02111 6.67677 13.9981" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M24.005 12L24.0038 24.0088L32.4832 32.4882" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>历史</span></button>
-    <button id="import" class="tool" type="button" title="引入 Cursor 对话"><svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M5 30L10 6H38L43 30" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 30H14.9091L16.7273 36H31.2727L33.0909 30H43V43H5V30Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><path d="M18 20L24 26L30 20" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 26V14" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>引入</span></button>
-    <button id="export" class="tool" type="button" title="导出当前对话"><svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M5 30L10 6H38L43 30" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 30H14.9091L16.7273 36H31.2727L33.0909 30H43V43H5V30Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><path d="M18 19L24 13L30 19" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 13V25" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>导出</span></button>
-    <button id="create" class="tool" type="button" title="新对话"><svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24.0605 10L24.0239 38" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 24L38 24" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>新建</span></button>
-    <button id="usage" class="tool" type="button" title="剩余用量与 Token 统计"><svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M6 42H42" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><rect x="10" y="24" width="6" height="12" rx="1" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><rect x="21" y="14" width="6" height="22" rx="1" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><rect x="32" y="8" width="6" height="28" rx="1" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/></svg><span>用量</span></button>
-    <button id="settings" class="tool" type="button" title="设置"><svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M18.2838 43.1713C14.9327 42.1736 11.9498 40.3213 9.58787 37.867C10.469 36.8227 11 35.4734 11 34.0001C11 30.6864 8.31371 28.0001 5 28.0001C4.79955 28.0001 4.60139 28.01 4.40599 28.0292C4.13979 26.7277 4 25.3803 4 24.0001C4 21.9095 4.32077 19.8938 4.91579 17.9995C4.94381 17.9999 4.97188 18.0001 5 18.0001C8.31371 18.0001 11 15.3138 11 12.0001C11 11.0488 10.7786 10.1493 10.3846 9.35011C12.6975 7.1995 15.5205 5.59002 18.6521 4.72314C19.6444 6.66819 21.6667 8.00013 24 8.00013C26.3333 8.00013 28.3556 6.66819 29.3479 4.72314C32.4795 5.59002 35.3025 7.1995 37.6154 9.35011C37.2214 10.1493 37 11.0488 37 12.0001C37 15.3138 39.6863 18.0001 43 18.0001C43.0281 18.0001 43.0562 17.9999 43.0842 17.9995C43.6792 19.8938 44 21.9095 44 24.0001C44 25.3803 43.8602 26.7277 43.594 28.0292C43.3986 28.01 43.2005 28.0001 43 28.0001C39.6863 28.0001 37 30.6864 37 34.0001C37 35.4734 37.531 36.8227 38.4121 37.867C36.0502 40.3213 33.0673 42.1736 29.7162 43.1713C28.9428 40.752 26.676 39.0001 24 39.0001C21.324 39.0001 19.0572 40.752 18.2838 43.1713Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><path d="M24 31C27.866 31 31 27.866 31 24C31 20.134 27.866 17 24 17C20.134 17 17 20.134 17 24C17 27.866 20.134 31 24 31Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/></svg><span>设置</span></button>
-  </div>
-</header>
-<div id="history-panel" hidden></div>
-<div id="settings-panel" hidden></div>
-<div id="usage-panel" hidden></div>
-<main id="messages"></main>
-<button id="scroll-bottom" class="scroll-bottom" type="button" hidden title="回到底部" aria-label="回到底部"><svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24 10V36" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 25L24 37L36 25" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-<footer>
-  <div id="elicitation" class="card" hidden></div>
-  <div id="permission" class="card" hidden></div>
-  <div id="setup" class="card" hidden></div>
-  <div id="auth" class="card" hidden></div>
-  <div id="slash" hidden></div>
-  <div class="composer">
-    <div id="chips" class="chips" hidden></div>
-    <textarea id="input" rows="2" placeholder="输入任务，Enter 发送"></textarea>
-    <div class="composer-bar">
-      <div id="selectors"></div>
-      <button id="send" type="button">发送</button>
-    </div>
-  </div>
-  <div id="status-row" class="status-row">
-    <button id="statusline" class="status" type="button" data-state="connecting">等待连接</button>
-    <button id="usage-pill" class="usage-pill" type="button" hidden></button>
-  </div>
-</footer>
-<script nonce="${nonce}" src="${script}?v=${Date.now()}"></script>
-</body>
-</html>`;
 }

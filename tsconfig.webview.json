@@ -15,6 +15,7 @@
     },
     "include": [
         "src/webview/**/*.ts",
-        "src/chat/types.ts"
+        "src/chat/types.ts",
+        "src/chat/pricing.ts"
     ]
 }

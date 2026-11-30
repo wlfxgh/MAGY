@@ -11,6 +11,7 @@ suite("magy", () => {
         assert.ok(commands.includes("magy.showHistory"));
         assert.ok(commands.includes("magy.newChat"));
         assert.ok(commands.includes("magy.addSelection"));
-        assert.ok(commands.includes("magy.installRuntime"));
+        assert.ok(commands.includes("magy.checkRuntime"));
+        assert.ok(commands.includes("magy.manageExtensions"));
     });
 });

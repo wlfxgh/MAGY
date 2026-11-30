@@ -1,3 +1,4 @@
+import { computeCacheMetrics, estimateTokenCost, formatHitRate, formatUsd, resolveCompactMilestone } from "../chat/pricing";
 import { ICON_CLOSE, ICON_EXTERNAL, ICON_REFRESH } from "./icons";
 import type { ChatTokenStats, QuotaBucketView, QuotaGroupView, UiState, VsCodeApi } from "./types";
 import { formatExactNumber, formatRelativeTime, formatResetCountdown, formatTime, formatTokenCount } from "./utils";
@@ -32,7 +33,8 @@ export function renderUsage(ctx: UsageContext): void {
 
     const quota = ui.state.quota || { loading: false, groups: [] };
     const stats = ui.state.tokenStats;
-    const signature = JSON.stringify([stats ?? null, quota]);
+    const modelHint = activeModelHint(ui);
+    const signature = JSON.stringify([stats ?? null, quota, modelHint, Boolean(ui.state.busy)]);
     if (signature === ui.usageSignature && usageEl.querySelector(".usage-shell")) {
         return;
     }
@@ -84,7 +86,7 @@ export function renderUsage(ctx: UsageContext): void {
 
     const body = document.createElement("div");
     body.className = "usage-body";
-    body.append(renderTokenSection(stats), renderQuotaSection(ui, vscode));
+    body.append(renderTokenSection(stats, modelHint, ui, vscode, setUsageOpen), renderQuotaSection(ui, vscode));
 
     shell.append(head, body);
     usageEl.append(shell);
@@ -128,7 +130,20 @@ export function renderUsagePill(pillEl: HTMLButtonElement | null, ui: UiState, i
     }
 
     if (stats && stats.total.totalTokens > 0) {
+        const modelHint = stats.modelName || stats.modelId || activeModelHint(ui);
+        const est = estimateTokenCost(stats.total, modelHint, stats.contextUsed);
+        const totalCost = stats.totalCostUsd !== undefined ? stats.totalCostUsd : est.breakdown.totalCostUsd;
+        const savedCost = stats.savedCostUsd !== undefined ? stats.savedCostUsd : est.breakdown.savedCostUsd;
+        if (totalCost > 0) {
+            text += ` · ${formatUsd(totalCost)}`;
+        }
         tips.push(`对话累计：${formatExactNumber(stats.total.totalTokens)} tokens（输入 ${formatExactNumber(stats.total.inputTokens)} / 输出 ${formatExactNumber(stats.total.outputTokens)}）`);
+        if (est.cache.totalInputTokens > 0) {
+            tips.push(`缓存命中率：${formatHitRate(est.cache.cacheHitRate)}（命中 ${formatExactNumber(est.cache.cachedReadTokens)} / 总输入 ${formatExactNumber(est.cache.totalInputTokens)}）`);
+        }
+        if (totalCost > 0) {
+            tips.push(`API 参考花费：约 ${formatUsd(totalCost)}${savedCost > 0 ? `（缓存节省约 ${formatUsd(savedCost)}）` : ""} · ${est.pricing.label}`);
+        }
     }
 
     if (quota?.groups?.length) {
@@ -165,7 +180,22 @@ export function renderUsagePill(pillEl: HTMLButtonElement | null, ui: UiState, i
     pillEl.append(dot, label);
 }
 
-function renderTokenSection(stats: ChatTokenStats | undefined): HTMLDivElement {
+function activeModelHint(ui: UiState): string | undefined {
+    const opt = (ui.state.options || []).find((item) => item.id === "model" || item.category === "model");
+    if (!opt) {
+        return undefined;
+    }
+    const choice = opt.options.find((item) => item.value === opt.current);
+    return choice?.name || opt.current || undefined;
+}
+
+function renderTokenSection(
+    stats: ChatTokenStats | undefined,
+    activeModel: string | undefined,
+    ui: UiState,
+    vscode: VsCodeApi,
+    setUsageOpen: (open: boolean) => void,
+): HTMLDivElement {
     const group = document.createElement("div");
     group.className = "usage-group";
 
@@ -217,19 +247,55 @@ function renderTokenSection(stats: ChatTokenStats | undefined): HTMLDivElement {
     }
 
     const total = stats.total;
+    const modelHint = stats.modelName || stats.modelId || activeModel;
+    const fallbackEstimate = estimateTokenCost(total, modelHint, stats.contextUsed);
+    const cache = fallbackEstimate.cache;
+    const pricing = fallbackEstimate.pricing;
+    const totalCostUsd = stats.totalCostUsd !== undefined ? stats.totalCostUsd : fallbackEstimate.breakdown.totalCostUsd;
+    const savedCostUsd = stats.savedCostUsd !== undefined ? stats.savedCostUsd : fallbackEstimate.breakdown.savedCostUsd;
+    const breakdown = stats.costBreakdown ?? fallbackEstimate.breakdown;
+
     const grid = document.createElement("div");
     grid.className = "usage-metrics-grid";
 
     const totalVal = total.totalTokens > 0 ? total.totalTokens : stats.contextUsed;
+    const hitRateLabel = cache.totalInputTokens > 0 ? formatHitRate(cache.cacheHitRate) : "—";
+    const hitRateHint = cache.cachedReadTokens > 0
+        ? `命中 ${formatTokenCount(cache.cachedReadTokens)} / ${formatTokenCount(cache.totalInputTokens)}`
+        : "暂无缓存命中";
+    const hitRateTitle = cache.totalInputTokens > 0
+        ? `缓存读取 ${formatExactNumber(cache.cachedReadTokens)} / 总输入 ${formatExactNumber(cache.totalInputTokens)} (${hitRateLabel})${cache.cachedWriteTokens > 0 ? ` · 缓存写入 ${formatExactNumber(cache.cachedWriteTokens)}` : ""}`
+        : "暂无输入数据";
+
+    const costTitleParts = [
+        `估算依据：${pricing.label}`,
+        `非缓存输入 ${formatUsd(breakdown.inputCostUsd)}`,
+        `缓存读取 ${formatUsd(breakdown.cachedReadCostUsd)}`,
+    ];
+    if (breakdown.cachedWriteCostUsd > 0) {
+        costTitleParts.push(`缓存写入 ${formatUsd(breakdown.cachedWriteCostUsd)}`);
+    }
+    costTitleParts.push(`输出 ${formatUsd(breakdown.outputCostUsd)}`);
+    if (savedCostUsd > 0) {
+        costTitleParts.push(`缓存已省约 ${formatUsd(savedCostUsd)}`);
+    }
+
     grid.append(
         makeMetricCell("总计 Token", formatTokenCount(totalVal), `${formatExactNumber(totalVal)} tokens`),
+        makeMetricCell("缓存命中率", hitRateLabel, hitRateTitle, hitRateHint),
+        makeMetricCell(
+            "估算 API 花费",
+            formatUsd(totalCostUsd),
+            costTitleParts.join(" · "),
+            savedCostUsd > 0 ? `缓存省约 ${formatUsd(savedCostUsd)}` : pricing.label,
+        ),
         makeMetricCell(
             "输入 Token",
-            formatTokenCount(total.inputTokens),
-            total.cachedReadTokens > 0
-                ? `输入 ${formatExactNumber(total.inputTokens)} · 缓存读取 ${formatExactNumber(total.cachedReadTokens)}${total.cachedWriteTokens > 0 ? ` · 缓存写入 ${formatExactNumber(total.cachedWriteTokens)}` : ""}`
-                : `${formatExactNumber(total.inputTokens)} tokens`,
-            total.cachedReadTokens > 0 ? `含缓存 ${formatTokenCount(total.cachedReadTokens)}` : undefined,
+            formatTokenCount(cache.uncachedInputTokens),
+            cache.cachedReadTokens > 0
+                ? `非缓存输入 ${formatExactNumber(cache.uncachedInputTokens)} · 缓存读取 ${formatExactNumber(cache.cachedReadTokens)}${cache.cachedWriteTokens > 0 ? ` · 缓存写入 ${formatExactNumber(cache.cachedWriteTokens)}` : ""}`
+                : `${formatExactNumber(cache.uncachedInputTokens)} tokens`,
+            cache.cachedReadTokens > 0 ? `含缓存 ${formatTokenCount(cache.cachedReadTokens)}` : undefined,
         ),
         makeMetricCell("输出 Token", formatTokenCount(total.outputTokens), `${formatExactNumber(total.outputTokens)} tokens`),
         makeMetricCell("思考 Token", formatTokenCount(total.thoughtTokens), `${formatExactNumber(total.thoughtTokens)} tokens`),
@@ -238,17 +304,67 @@ function renderTokenSection(stats: ChatTokenStats | undefined): HTMLDivElement {
 
     if (stats.lastTurn && stats.turns > 0) {
         const last = stats.lastTurn;
+        const lastCache = computeCacheMetrics(last);
+        const lastCost = stats.lastTurnCostUsd !== undefined
+            ? stats.lastTurnCostUsd
+            : estimateTokenCost(last, modelHint, stats.contextUsed).breakdown.totalCostUsd;
         const summary = document.createElement("div");
         summary.className = "usage-last-turn";
         const parts = [
-            `输入 ${formatTokenCount(last.inputTokens)}`,
-            `输出 ${formatTokenCount(last.outputTokens)}`,
+            `输入 ${formatTokenCount(lastCache.uncachedInputTokens)}`,
         ];
+        if (lastCache.cachedReadTokens > 0) {
+            parts.push(`缓存 ${formatTokenCount(lastCache.cachedReadTokens)} (${formatHitRate(lastCache.cacheHitRate)})`);
+        }
+        parts.push(`输出 ${formatTokenCount(last.outputTokens)}`);
         if (last.thoughtTokens > 0) {
             parts.push(`思考 ${formatTokenCount(last.thoughtTokens)}`);
         }
+        if (lastCost > 0) {
+            parts.push(`约 ${formatUsd(lastCost)}`);
+        }
         summary.textContent = `本轮：${parts.join(" · ")}`;
         group.append(summary);
+    }
+
+    const note = document.createElement("div");
+    note.className = "usage-footnote";
+    note.textContent = `按 ${pricing.label} 公开 API 费率估算（仅供参考，订阅账号不另扣 API 费用）。`;
+    group.append(note);
+
+    const contextPct = stats.contextSize > 0 ? stats.contextUsed / stats.contextSize : 0;
+    const shouldSuggestCompact = stats.contextUsed >= 180_000 || contextPct >= 0.5 || stats.turns >= 6;
+    if (shouldSuggestCompact) {
+        const tip = document.createElement("div");
+        tip.className = "usage-compact-tip";
+        const tipText = document.createElement("span");
+        tipText.className = "usage-compact-text";
+        tipText.textContent = stats.contextUsed >= 180_000
+            ? "当前上下文已较高，建议运行 /compact 压缩或新开对话以节省后续 Token。"
+            : "多轮交互后上下文会持续累积，可用 /compact 压缩早期记录。";
+        const actions = document.createElement("div");
+        actions.className = "usage-compact-actions";
+        const compactBtn = document.createElement("button");
+        compactBtn.type = "button";
+        compactBtn.className = "settings-mini-btn";
+        compactBtn.textContent = "压缩 (/compact)";
+        compactBtn.disabled = Boolean(ui.state.busy);
+        compactBtn.addEventListener("click", () => {
+            setUsageOpen(false);
+            vscode.postMessage({ type: "compactChat" });
+        });
+        const newBtn = document.createElement("button");
+        newBtn.type = "button";
+        newBtn.className = "settings-mini-btn ghost";
+        newBtn.textContent = "新对话";
+        newBtn.disabled = Boolean(ui.state.busy);
+        newBtn.addEventListener("click", () => {
+            setUsageOpen(false);
+            vscode.postMessage({ type: "newChat" });
+        });
+        actions.append(compactBtn, newBtn);
+        tip.append(tipText, actions);
+        group.append(tip);
     }
 
     return group;
@@ -460,6 +576,135 @@ function bucketWindowLabel(bucket: QuotaBucketView): string {
         return "每周额度";
     }
     return bucket.name;
+}
+
+export interface CompactAlertContext {
+    el: HTMLElement | null;
+    ui: UiState;
+    vscode: VsCodeApi;
+    isGate: boolean;
+    hasOverlayPrompt: boolean;
+}
+
+const dismissedMilestoneByChat = new Map<string, number>();
+
+/** Pops up a dismissible compaction alert when context crosses milestones (300K, 600K, 900K). */
+export function renderCompactAlert(ctx: CompactAlertContext): void {
+    const { el, ui, vscode, isGate, hasOverlayPrompt } = ctx;
+    if (!el) {
+        return;
+    }
+    const stats = ui.state.tokenStats;
+    const chatId = ui.state.activeId || "__default__";
+    const used = stats?.contextUsed ?? 0;
+    const size = stats?.contextSize ?? 0;
+    const dismissed = dismissedMilestoneByChat.get(chatId) ?? 0;
+
+    if (dismissed > 0 && used < dismissed) {
+        dismissedMilestoneByChat.delete(chatId);
+    }
+
+    const milestone = !isGate && !hasOverlayPrompt ? resolveCompactMilestone(used, size) : null;
+    const effectiveDismissed = dismissedMilestoneByChat.get(chatId) ?? 0;
+    if (!milestone || milestone.threshold <= effectiveDismissed) {
+        el.hidden = true;
+        delete el.dataset.milestone;
+        delete el.dataset.chatId;
+        el.replaceChildren();
+        return;
+    }
+
+    const pct = size > 0 ? Math.min(100, Math.round((used / size) * 100)) : 0;
+    const busy = Boolean(ui.state.busy);
+    const usageDetail = size > 0
+        ? `当前上下文 ${formatTokenCount(used)} / ${formatTokenCount(size)} (${pct}%)`
+        : `当前上下文 ${formatTokenCount(used)} tokens`;
+    const bodyText = milestone.severity === "danger"
+        ? `${usageDetail}，已接近窗口上限，强烈建议立即压缩或新开对话以免丢上下文。`
+        : `${usageDetail}，长上下文会明显加快额度消耗，建议运行 /compact 压缩早期记录。`;
+
+    // Update text/disabled state in place when already displaying the same chat + milestone so animation does not replay
+    if (!el.hidden && el.dataset.chatId === chatId && el.dataset.milestone === milestone.key) {
+        el.dataset.severity = milestone.severity;
+        const sub = el.querySelector<HTMLElement>(".compact-alert-desc");
+        if (sub && sub.textContent !== bodyText) {
+            sub.textContent = bodyText;
+        }
+        const compactBtn = el.querySelector<HTMLButtonElement>('[data-action="compact"]');
+        if (compactBtn) {
+            compactBtn.disabled = busy;
+            compactBtn.title = busy ? "请等待当前回复完成后压缩" : "发送 /compact 压缩上下文";
+        }
+        const newBtn = el.querySelector<HTMLButtonElement>('[data-action="newChat"]');
+        if (newBtn) {
+            newBtn.disabled = busy;
+        }
+        return;
+    }
+
+    el.dataset.chatId = chatId;
+    el.dataset.milestone = milestone.key;
+    el.dataset.severity = milestone.severity;
+    el.hidden = false;
+
+    const dismissCurrent = (): void => {
+        dismissedMilestoneByChat.set(chatId, milestone.threshold);
+        el.hidden = true;
+        delete el.dataset.milestone;
+        el.replaceChildren();
+    };
+
+    const head = document.createElement("div");
+    head.className = "compact-alert-head";
+    const title = document.createElement("strong");
+    title.className = "compact-alert-title";
+    title.textContent = `上下文已达 ${milestone.label} 提醒`;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "compact-alert-close";
+    closeBtn.title = "暂不提醒，下次更高档位再提示";
+    closeBtn.setAttribute("aria-label", "关闭压缩提示");
+    closeBtn.innerHTML = ICON_CLOSE;
+    closeBtn.addEventListener("click", dismissCurrent);
+    head.append(title, closeBtn);
+
+    const desc = document.createElement("p");
+    desc.className = "compact-alert-desc";
+    desc.textContent = bodyText;
+
+    const actions = document.createElement("div");
+    actions.className = "compact-alert-actions";
+
+    const compactBtn = document.createElement("button");
+    compactBtn.type = "button";
+    compactBtn.className = "primary";
+    compactBtn.dataset.action = "compact";
+    compactBtn.textContent = "立即压缩 (/compact)";
+    compactBtn.disabled = busy;
+    compactBtn.title = busy ? "请等待当前回复完成后压缩" : "发送 /compact 压缩上下文";
+    compactBtn.addEventListener("click", () => {
+        dismissCurrent();
+        vscode.postMessage({ type: "compactChat" });
+    });
+
+    const newBtn = document.createElement("button");
+    newBtn.type = "button";
+    newBtn.dataset.action = "newChat";
+    newBtn.textContent = "新对话";
+    newBtn.disabled = busy;
+    newBtn.addEventListener("click", () => {
+        dismissCurrent();
+        vscode.postMessage({ type: "newChat" });
+    });
+
+    const skipBtn = document.createElement("button");
+    skipBtn.type = "button";
+    skipBtn.className = "ghost";
+    skipBtn.textContent = "忽略本档";
+    skipBtn.addEventListener("click", dismissCurrent);
+
+    actions.append(compactBtn, newBtn, skipBtn);
+    el.replaceChildren(head, desc, actions);
 }
 
 function cleanModelList(description?: string): string {

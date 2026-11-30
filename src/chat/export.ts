@@ -1,3 +1,4 @@
+import { computeCacheMetrics, estimateTokenCost, formatHitRate, formatUsd } from "./pricing";
 import type { ChatRecord, CodeAttachment, StoredMessage } from "./types";
 
 /** Produces a safe cross-platform base filename (without extension) from a chat title. */
@@ -28,7 +29,19 @@ export function formatChatAsMarkdown(chat: ChatRecord): string {
     metaParts.push(`消息数：${chat.messages.length}`);
     if (chat.tokenStats && chat.tokenStats.total.totalTokens > 0) {
         const t = chat.tokenStats.total;
-        metaParts.push(`累计 Token：${t.totalTokens.toLocaleString("en-US")}（输入 ${t.inputTokens.toLocaleString("en-US")} / 输出 ${t.outputTokens.toLocaleString("en-US")}）`);
+        const cache = computeCacheMetrics(t);
+        const estimated = chat.tokenStats.totalCostUsd !== undefined
+            ? chat.tokenStats.totalCostUsd
+            : estimateTokenCost(t, chat.tokenStats.modelName || chat.tokenStats.modelId, chat.tokenStats.contextUsed).breakdown.totalCostUsd;
+        const extra: string[] = [];
+        if (cache.totalInputTokens > 0) {
+            extra.push(`缓存命中 ${formatHitRate(cache.cacheHitRate)}`);
+        }
+        if (estimated > 0) {
+            extra.push(`API 估算 ${formatUsd(estimated)}`);
+        }
+        const suffix = extra.length ? ` · ${extra.join(" · ")}` : "";
+        metaParts.push(`累计 Token：${t.totalTokens.toLocaleString("en-US")}（输入 ${t.inputTokens.toLocaleString("en-US")} / 输出 ${t.outputTokens.toLocaleString("en-US")}）${suffix}`);
     }
     lines.push(`> ${metaParts.join(" · ")}`);
 

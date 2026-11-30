@@ -1,0 +1,241 @@
+#messages, .history-list, .settings-body, .usage-body, .ext-body, .elicit-body, #stage-stack, pre, .table-wrap, .diff-code {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ink) 22%, transparent) transparent;
+}
+
+#messages::-webkit-scrollbar,
+.history-list::-webkit-scrollbar,
+.settings-body::-webkit-scrollbar,
+.usage-body::-webkit-scrollbar,
+.ext-body::-webkit-scrollbar,
+.elicit-body::-webkit-scrollbar,
+#stage-stack::-webkit-scrollbar,
+pre::-webkit-scrollbar,
+.table-wrap::-webkit-scrollbar,
+.diff-code::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+#messages::-webkit-scrollbar-track,
+.history-list::-webkit-scrollbar-track,
+.settings-body::-webkit-scrollbar-track,
+.usage-body::-webkit-scrollbar-track,
+.ext-body::-webkit-scrollbar-track,
+.elicit-body::-webkit-scrollbar-track,
+#stage-stack::-webkit-scrollbar-track,
+pre::-webkit-scrollbar-track,
+.table-wrap::-webkit-scrollbar-track,
+.diff-code::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+#messages::-webkit-scrollbar-thumb,
+.history-list::-webkit-scrollbar-thumb,
+.settings-body::-webkit-scrollbar-thumb,
+.usage-body::-webkit-scrollbar-thumb,
+.ext-body::-webkit-scrollbar-thumb,
+.elicit-body::-webkit-scrollbar-thumb,
+#stage-stack::-webkit-scrollbar-thumb,
+pre::-webkit-scrollbar-thumb,
+.table-wrap::-webkit-scrollbar-thumb,
+.diff-code::-webkit-scrollbar-thumb {
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink) 20%, transparent);
+}
+
+#messages::-webkit-scrollbar-thumb:hover,
+.history-list::-webkit-scrollbar-thumb:hover,
+.settings-body::-webkit-scrollbar-thumb:hover,
+.usage-body::-webkit-scrollbar-thumb:hover,
+.ext-body::-webkit-scrollbar-thumb:hover,
+.elicit-body::-webkit-scrollbar-thumb:hover,
+#stage-stack::-webkit-scrollbar-thumb:hover,
+pre::-webkit-scrollbar-thumb:hover,
+.table-wrap::-webkit-scrollbar-thumb:hover,
+.diff-code::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ink) 36%, transparent);
+}
+
+#messages::-webkit-scrollbar-button,
+.history-list::-webkit-scrollbar-button,
+.settings-body::-webkit-scrollbar-button,
+.usage-body::-webkit-scrollbar-button,
+.ext-body::-webkit-scrollbar-button,
+.elicit-body::-webkit-scrollbar-button,
+#stage-stack::-webkit-scrollbar-button,
+pre::-webkit-scrollbar-button,
+.table-wrap::-webkit-scrollbar-button,
+.diff-code::-webkit-scrollbar-button {
+  display: none;
+}
+
+a {
+  color: var(--vscode-textLink-foreground);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+/* Motion & Live Feedback System */
+.status[data-state="running"]::before,
+.status[data-state="connecting"]::before {
+  animation: magy-pulse-ring 1.5s ease-in-out infinite;
+}
+
+#history-panel:not([hidden]),
+#settings-panel:not([hidden]),
+#usage-panel:not([hidden]),
+#extensions-panel:not([hidden]),
+#compact-alert:not([hidden]),
+#picker-menu:not([hidden]),
+#slash:not([hidden]) {
+  animation: magy-pop 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+button,
+.history-item,
+.picker-option,
+.slash-item {
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.live-indicator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  animation: magy-enter 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.live-indicator .live-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.live-indicator .live-dots i {
+  display: block;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--vscode-button-background);
+  animation: magy-dot-bounce 1.2s ease-in-out infinite;
+}
+
+.live-indicator .live-dots i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.live-indicator .live-dots i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.live-indicator .live-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.live-indicator .live-time {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes magy-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes magy-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes magy-expand {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes magy-shimmer {
+  0% {
+    background-position: 180% 0;
+  }
+  100% {
+    background-position: -180% 0;
+  }
+}
+
+@keyframes magy-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes magy-pulse-ring {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--vscode-button-background) 55%, transparent);
+  }
+  50% {
+    transform: scale(1.15);
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+
+@keyframes magy-pulse-soft {
+  0%, 100% {
+    opacity: 0.65;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+@keyframes magy-dot-bounce {
+  0%, 60%, 100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
