@@ -1,7 +1,27 @@
 import { randomUUID } from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ChatMeta, ChatRecord, StoredMessage } from "./types";
+
+/** Finalizes any leftover `in_progress`/`pending` thought or tool items from a previous run. */
+export function sanitizeStaleChatRecord(record: ChatRecord, now = Date.now()): boolean {
+    if (!Array.isArray(record.messages)) {
+        return false;
+    }
+    let changed = false;
+    const fallbackFinishedAt = record.updatedAt || now;
+    for (const message of record.messages) {
+        if ((message.role === "thought" || message.role === "tool") && (message.status === "in_progress" || message.status === "pending")) {
+            message.status = "cancelled";
+            if (!message.finishedAt) {
+                message.finishedAt = Math.max(message.startedAt ?? 0, fallbackFinishedAt);
+            }
+            changed = true;
+        }
+    }
+    return changed;
+}
 
 interface IndexFile {
     activeId: string;
@@ -66,6 +86,10 @@ export class ChatStore {
         }
         try {
             const record = JSON.parse(await fs.readFile(this.chatFile(safe), "utf8")) as ChatRecord;
+            if (sanitizeStaleChatRecord(record)) {
+                this.upsertMeta(record);
+                void fs.writeFile(this.chatFile(safe), JSON.stringify(record), "utf8").catch(() => undefined);
+            }
             this.cache.set(safe, record);
             return record;
         } catch {
@@ -100,6 +124,16 @@ export class ChatStore {
         await fs.mkdir(this.root, { recursive: true });
         await fs.writeFile(this.chatFile(record.id), JSON.stringify(record), "utf8");
         await this.writeIndex();
+    }
+
+    /** Synchronously flushes a chat record during extension host shutdown so active states are finalized on disk. */
+    saveSync(record: ChatRecord): void {
+        record.updatedAt = Date.now();
+        this.cache.set(record.id, record);
+        this.upsertMeta(record);
+        fsSync.mkdirSync(this.root, { recursive: true });
+        fsSync.writeFileSync(this.chatFile(record.id), JSON.stringify(record), "utf8");
+        fsSync.writeFileSync(this.indexFile(), JSON.stringify(this.index), "utf8");
     }
 
     setActive(id: string): void {

@@ -900,6 +900,9 @@ function syncLivePulse(): void {
         ui.busyStartedAt = Date.now();
     } else if (!busy) {
         ui.busyStartedAt = 0;
+        if (ui.pendingSend && ui.state.status !== "connecting") {
+            ui.pendingSend = false;
+        }
     }
 
     const msgs = ui.state.messages || [];
@@ -908,11 +911,23 @@ function syncLivePulse(): void {
         node.classList.remove("streaming");
     }
     const liveNodes = messagesEl.querySelectorAll<HTMLElement>("[data-live-since]");
-    for (const el of liveNodes) {
-        const since = Number(el.dataset.liveSince || 0);
-        const label = el.dataset.liveLabel || "进行中";
-        if (since > 0) {
-            el.textContent = `${label} · ${formatElapsed(since)}`;
+    if (!busy) {
+        for (const el of liveNodes) {
+            el.removeAttribute("data-live-since");
+            el.removeAttribute("data-live-label");
+            el.textContent = "已中断";
+            const parent = el.closest<HTMLElement>(".msg");
+            if (parent && (parent.dataset.status === "in_progress" || parent.dataset.status === "pending")) {
+                parent.dataset.status = "cancelled";
+            }
+        }
+    } else {
+        for (const el of liveNodes) {
+            const since = Number(el.dataset.liveSince || 0);
+            const label = el.dataset.liveLabel || "进行中";
+            if (since > 0) {
+                el.textContent = `${label} · ${formatElapsed(since)}`;
+            }
         }
     }
 
@@ -945,10 +960,11 @@ function syncLivePulse(): void {
         indicator.remove();
     }
 
-    const needTick = busy || liveNodes.length > 0;
+    const activeLiveNodes = busy ? liveNodes.length : 0;
+    const needTick = busy || activeLiveNodes > 0;
     if (needTick && !ui.liveTimer) {
         ui.liveTimer = window.setInterval(() => {
-            if (!ui.state.busy && !messagesEl.querySelector("[data-live-since]")) {
+            if (!ui.state.busy) {
                 clearInterval(ui.liveTimer);
                 ui.liveTimer = 0;
                 syncLivePulse();
@@ -976,7 +992,9 @@ function syncLivePulse(): void {
 }
 
 function updateDetailsNode(node: HTMLDetailsElement, message: StoredMessage, isUpdate: boolean): void {
-    const norm = normalizeToolMeta(message);
+    const rawNorm = normalizeToolMeta(message);
+    const staleWhileIdle = !ui.state.busy && (rawNorm.status === "in_progress" || rawNorm.status === "pending");
+    const norm = staleWhileIdle ? { ...rawNorm, status: "cancelled" } : rawNorm;
     node.dataset.status = norm.status || "";
     if (norm.kind) {
         node.dataset.kind = norm.kind;
@@ -997,7 +1015,7 @@ function updateDetailsNode(node: HTMLDetailsElement, message: StoredMessage, isU
     icon.innerHTML = iconSvg(norm.role === "thought" ? "thought" : norm.kind);
     const name = document.createElement("span");
     name.className = "tool-name";
-    const active = norm.status === "in_progress" || norm.status === "pending";
+    const active = Boolean(ui.state.busy) && (norm.status === "in_progress" || norm.status === "pending");
     if (norm.role === "thought") {
         name.textContent = active ? "正在思考" : "已思考";
         line.append(icon, name);
@@ -1013,6 +1031,11 @@ function updateDetailsNode(node: HTMLDetailsElement, message: StoredMessage, isU
             const status = document.createElement("span");
             status.className = "tool-status";
             status.textContent = dur;
+            line.append(status);
+        } else if (staleWhileIdle) {
+            const status = document.createElement("span");
+            status.className = "tool-status";
+            status.textContent = "已中断";
             line.append(status);
         } else if (active) {
             const status = document.createElement("span");
@@ -1095,7 +1118,7 @@ function updateDetailsNode(node: HTMLDetailsElement, message: StoredMessage, isU
             status.textContent = code === 0 ? (dur ? `完成 · ${dur}` : "完成") : `退出 ${code}${dur ? ` · ${dur}` : ""}`;
             line.append(status);
         } else {
-            const state = statusLabel(norm.status);
+            const state = staleWhileIdle ? "已中断" : statusLabel(norm.status);
             const dur = !(norm.detail || "").includes("s") ? durationLabel(message) : "";
             const badgeText = [state, dur].filter(Boolean).join(" · ");
             if (badgeText) {

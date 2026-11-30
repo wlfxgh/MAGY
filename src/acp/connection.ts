@@ -66,14 +66,25 @@ export class AcpConnection {
                 this.dispatch(message);
             }
         });
+        this.proc.stdout.on("close", () => {
+            this.reportExit(null, new Error("反重力连接已断开"));
+        });
+        this.proc.stdout.on("error", (error) => {
+            this.reportExit(null, error);
+        });
         this.proc.stderr.on("data", (chunk: Buffer) => {
             options.onStderr?.(chunk.toString("utf8"));
         });
-        this.proc.stdin.on("error", () => undefined);
+        this.proc.stdin.on("error", (error) => {
+            this.reportExit(null, error);
+        });
         this.proc.on("error", (error) => {
             this.reportExit(null, error);
         });
         this.proc.on("exit", (code) => {
+            this.reportExit(code, new Error(`反重力进程已退出 (${code ?? "未知"})`));
+        });
+        this.proc.on("close", (code) => {
             this.reportExit(code, new Error(`反重力进程已退出 (${code ?? "未知"})`));
         });
     }
@@ -132,6 +143,7 @@ export class AcpConnection {
     }
 
     dispose(): void {
+        this.reportedExit = true;
         const pid = this.proc.pid;
         this.fail(new Error("连接已关闭"));
         if (process.platform === "win32" && pid) {

@@ -4,6 +4,8 @@ import { AgyRuntime } from "./agent/runtime";
 import { ChatController } from "./chat/controller";
 import { ChatStore } from "./chat/store";
 
+let disposeOnDeactivate: (() => void) | undefined;
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     const output = vscode.window.createOutputChannel("MAGY");
     const storage = context.storageUri ?? context.globalStorageUri;
@@ -11,6 +13,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     await store.load();
     const runtime = new AgyRuntime((line) => output.appendLine(line));
     const controller = new ChatController(context, output, store, runtime);
+    disposeOnDeactivate = () => controller.dispose();
     const provider: vscode.WebviewViewProvider = {
         resolveWebviewView(webviewView) {
             controller.attach(webviewView, context.extensionUri);
@@ -57,4 +60,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
 }
 
-export function deactivate(): void {}
+export function deactivate(): void {
+    disposeOnDeactivate?.();
+    disposeOnDeactivate = undefined;
+}

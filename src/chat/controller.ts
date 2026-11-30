@@ -19,7 +19,7 @@ import { ExtensionBridge } from "./extensionHandlers";
 import { openChatLink, openWorkspaceFile, resolveLocalEntryUri, revealWorkspacePath } from "./fileLinks";
 import { CACHED_QUOTA_KEY, loadCachedQuota, saveCachedQuota } from "./quotaCache";
 import { displayLineRange, formatAttachedPrompt } from "./prompt";
-import { blankMessage, ChatStore } from "./store";
+import { blankMessage, ChatStore, sanitizeStaleChatRecord } from "./store";
 import { applyContextUsage, applyTurnUsage } from "./tokenStats";
 import { formatToolSummary, inferToolKind, toDisplayPath, toolBody } from "./toolFormat";
 import type { AuthMethodView, ChatRecord, CodeAttachment, CommandView, ConfigOptionView, ElicitationAction, ElicitationView, HostMessage, LinkStatus, McpServerInput, ModeView, PermissionView, QuotaStateView, SkillInput, StoredMessage, TokenUsage, ViewState } from "./types";
@@ -32,6 +32,7 @@ const PREFERRED_OPTIONS_KEY = "magy.preferredOptions";
 const AUTH_CONFIRMED_KEY = "magy.authConfirmed";
 const SKIP_PERMISSIONS_MODE_ID = "bypass-permissions";
 const UI_LIMIT = 300;
+const CANCEL_GRACE_MS = 3000;
 
 interface PendingElicitation {
     view: ElicitationView;
@@ -93,6 +94,7 @@ export class ChatController implements vscode.Disposable {
     private sessionChain: Promise<void> = Promise.resolve();
     private deltaTimer: ReturnType<typeof setTimeout> | undefined;
     private saveTimer: ReturnType<typeof setTimeout> | undefined;
+    private cancelTimer: ReturnType<typeof setTimeout> | undefined;
     private saveChat: ChatRecord | undefined;
     private readonly deletedIds = new Set<string>();
     private readonly pendingDeltas = new Map<string, StoredMessage>();
@@ -547,23 +549,51 @@ export class ChatController implements vscode.Disposable {
     }
 
     dispose(): void {
+        if (this.disposed) {
+            return;
+        }
         this.disposed = true;
+        this.clearCancelTimer();
         if (this.deltaTimer) {
             clearTimeout(this.deltaTimer);
+            this.deltaTimer = undefined;
         }
         if (this.saveTimer) {
             clearTimeout(this.saveTimer);
+            this.saveTimer = undefined;
         }
         if (this.quotaWarmTimer) {
             clearTimeout(this.quotaWarmTimer);
+            this.quotaWarmTimer = undefined;
         }
+        const activeToFlush = new Set<ChatRecord>();
+        const streaming = this.streamingChatId ? this.store.peek(this.streamingChatId) : undefined;
+        if (streaming && !this.deletedIds.has(streaming.id)) {
+            activeToFlush.add(streaming);
+        }
+        if (this.active && !this.deletedIds.has(this.active.id)) {
+            activeToFlush.add(this.active);
+        }
+        if (this.saveChat && !this.deletedIds.has(this.saveChat.id)) {
+            activeToFlush.add(this.saveChat);
+        }
+        this.saveChat = undefined;
+        for (const record of activeToFlush) {
+            sanitizeStaleChatRecord(record);
+            try {
+                this.store.saveSync(record);
+            } catch {
+                // Best-effort synchronous flush on host shutdown
+            }
+        }
+        this.busy = false;
+        this.awaitingIdle = false;
+        this.streamingChatId = undefined;
+        this.pendingPrompt = undefined;
+        this.queue.length = 0;
+        this.turnToken = randomUUID();
         this.cursorBridge.dispose();
-        for (const waiter of this.permissionWaiters.values()) {
-            waiter(null);
-        }
-        this.permissionWaiters.clear();
-        this.cancelAllElicitations();
-        this.stopProcess();
+        this.stopProcess("cancelled");
     }
 
     private async onMessage(message: unknown): Promise<void> {
@@ -801,7 +831,10 @@ export class ChatController implements vscode.Disposable {
     }
 
     private async retry(): Promise<void> {
-        this.stopProcess();
+        this.stopProcess("cancelled");
+        this.status = "connecting";
+        this.statusText = "正在重新连接";
+        this.pushStatus();
         try {
             await this.ensureSession(await this.current());
         } catch (error) {
@@ -1005,8 +1038,10 @@ export class ChatController implements vscode.Disposable {
             this.addMessage(chat, userMessage(outgoing));
             this.retitle(chat, outgoing);
         }
+        this.clearCancelTimer();
+        const turnToken = randomUUID();
         this.streamingChatId = chat.id;
-        this.turnToken = randomUUID();
+        this.turnToken = turnToken;
         this.busy = true;
         this.awaitingIdle = false;
         this.status = "running";
@@ -1015,6 +1050,9 @@ export class ChatController implements vscode.Disposable {
         let consumedContext = false;
         try {
             const sessionStatus = await this.ensureSession(chat);
+            if (this.turnToken !== turnToken || this.disposed) {
+                return;
+            }
             if (sessionStatus === "auth" || !chat.acpSessionId || !this.connection) {
                 this.pendingPrompt = outgoing;
                 this.busy = false;
@@ -1032,9 +1070,12 @@ export class ChatController implements vscode.Disposable {
                 sessionId: chat.acpSessionId,
                 prompt: [{ type: "text", text: prompt }],
             });
+            if (this.turnToken !== turnToken || this.disposed) {
+                return;
+            }
             const turnUsage = readPromptUsage(result);
-            if (turnUsage && this.recordedUsageTurnToken !== this.turnToken) {
-                this.recordedUsageTurnToken = this.turnToken;
+            if (turnUsage && this.recordedUsageTurnToken !== turnToken) {
+                this.recordedUsageTurnToken = turnToken;
                 this.recordTurnUsage(chat, turnUsage);
             }
             const stop = readStopReason(result);
@@ -1049,11 +1090,12 @@ export class ChatController implements vscode.Disposable {
             if (consumedContext) {
                 chat.needsContext = true;
             }
-            this.busy = false;
-            this.streamingChatId = undefined;
-            if (this.disposed) {
+            if (this.turnToken !== turnToken || this.disposed) {
                 return;
             }
+            this.busy = false;
+            this.awaitingIdle = false;
+            this.streamingChatId = undefined;
             if (isAuthError(error)) {
                 this.handleAuthFailure();
                 return;
@@ -1065,6 +1107,7 @@ export class ChatController implements vscode.Disposable {
     }
 
     private finishTurn(stopReason: string): void {
+        this.clearCancelTimer();
         const target = this.streamingChatId ? (this.store.peek(this.streamingChatId) ?? this.active) : this.active;
         if (target) {
             this.finalizeActiveMessages(target, stopReason === "cancelled" ? "cancelled" : "completed");
@@ -1099,23 +1142,47 @@ export class ChatController implements vscode.Disposable {
     }
 
     private cancel(): void {
-        const chat = this.active;
-        if (this.connection && chat?.acpSessionId) {
-            try {
-                this.connection.notify("session/cancel", { sessionId: chat.acpSessionId });
-            } catch (error) {
-                this.output.appendLine(withNetworkHint(error));
-            }
-        }
-        for (const waiter of this.permissionWaiters.values()) {
-            waiter(null);
-        }
-        this.permissionWaiters.clear();
-        this.permission = undefined;
-        this.cancelAllElicitations();
+        this.clearCancelTimer();
+        this.clearPendingInteractions();
         this.queue.length = 0;
+        const chat = this.streamingChatId ? (this.store.peek(this.streamingChatId) ?? this.active) : this.active;
+        if (!this.busy && !this.awaitingIdle && !this.streamingChatId) {
+            return;
+        }
+        if (!this.connection || !this.initialized || !chat?.acpSessionId) {
+            this.stopProcess("cancelled");
+            this.status = "disconnected";
+            this.statusText = "已取消，下次发送时重新连接";
+            this.pushStatus();
+            return;
+        }
+        try {
+            this.connection.notify("session/cancel", { sessionId: chat.acpSessionId });
+        } catch (error) {
+            this.output.appendLine(withNetworkHint(error));
+            this.stopProcess("cancelled");
+            this.status = "disconnected";
+            this.statusText = "连接已中断，已停止当前对话";
+            this.pushStatus();
+            return;
+        }
         this.statusText = "正在取消";
         this.pushStatus();
+        const targetTurn = this.turnToken;
+        this.cancelTimer = setTimeout(() => {
+            this.cancelTimer = undefined;
+            if (this.disposed || this.turnToken !== targetTurn) {
+                return;
+            }
+            if (!this.busy && !this.awaitingIdle && !this.streamingChatId) {
+                return;
+            }
+            this.output.appendLine("取消响应超时，已强制中断当前反重力连接");
+            this.stopProcess("cancelled");
+            this.status = "disconnected";
+            this.statusText = "已取消（连接已重置，下次发送自动重连）";
+            this.pushStatus();
+        }, CANCEL_GRACE_MS);
     }
 
     private async selectChat(id: string): Promise<void> {
@@ -1125,6 +1192,9 @@ export class ChatController implements vscode.Disposable {
         const chat = await this.store.get(id);
         if (!chat) {
             return;
+        }
+        if (this.streamingChatId !== chat.id) {
+            sanitizeStaleChatRecord(chat);
         }
         await this.flushSave();
         this.clearPendingDeltas();
@@ -2038,7 +2108,7 @@ export class ChatController implements vscode.Disposable {
     }
 
     private scheduleSave(chat: ChatRecord): void {
-        if (this.deletedIds.has(chat.id)) {
+        if (this.disposed || this.deletedIds.has(chat.id)) {
             return;
         }
         if (this.saveTimer) {
@@ -2070,7 +2140,8 @@ export class ChatController implements vscode.Disposable {
         }
     }
 
-    private stopProcess(): void {
+    private stopProcess(finalizeStatus: "cancelled" | "failed" = "cancelled"): void {
+        this.clearCancelTimer();
         this.connectGeneration += 1;
         this.connectAbort?.abort();
         this.connectAbort = undefined;
@@ -2079,9 +2150,39 @@ export class ChatController implements vscode.Disposable {
         this.connection = undefined;
         this.initialized = false;
         this.activeSessionId = undefined;
-        this.cancelAllElicitations();
+        this.clearPendingInteractions();
         this.tools.dispose();
         current?.dispose();
+        const hadActiveTurn = this.busy || this.awaitingIdle || Boolean(this.streamingChatId);
+        if (hadActiveTurn) {
+            const target = this.streamingChatId ? (this.store.peek(this.streamingChatId) ?? this.active) : this.active;
+            if (target && !this.disposed) {
+                this.finalizeActiveMessages(target, finalizeStatus);
+                this.scheduleSave(target);
+            }
+            this.busy = false;
+            this.awaitingIdle = false;
+            this.streamingChatId = undefined;
+            this.pendingPrompt = undefined;
+            this.queue.length = 0;
+            this.turnToken = randomUUID();
+        }
+    }
+
+    private clearCancelTimer(): void {
+        if (this.cancelTimer) {
+            clearTimeout(this.cancelTimer);
+            this.cancelTimer = undefined;
+        }
+    }
+
+    private clearPendingInteractions(): void {
+        for (const waiter of this.permissionWaiters.values()) {
+            waiter(null);
+        }
+        this.permissionWaiters.clear();
+        this.permission = undefined;
+        this.cancelAllElicitations();
     }
 
     private requireConnection(): AcpConnection {
@@ -2418,6 +2519,7 @@ export class ChatController implements vscode.Disposable {
         if (this.disposed) {
             return;
         }
+        this.clearCancelTimer();
         const target = this.streamingChatId ? (this.store.peek(this.streamingChatId) ?? this.active) : this.active;
         if (target) {
             this.finalizeActiveMessages(target, "failed");
@@ -2426,11 +2528,11 @@ export class ChatController implements vscode.Disposable {
         this.busy = false;
         this.awaitingIdle = false;
         this.streamingChatId = undefined;
+        this.turnToken = randomUUID();
         this.queue.length = 0;
         this.status = "error";
         this.statusText = message;
-        this.permission = undefined;
-        this.cancelAllElicitations();
+        this.clearPendingInteractions();
         this.ensureFallbackAuth();
         this.pushStatus();
         this.output.appendLine(message);

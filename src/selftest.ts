@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { isAuthError, RpcError } from "./acp/connection";
+import { AcpConnection, isAuthError, RpcError } from "./acp/connection";
 import { FrameDecoder } from "./acp/framer";
 import { flattenOptions, mergeTokenUsage, readAntigravityTier, readPromptUsage } from "./acp/content";
 import { buildElicitationResponse, parseElicitationRequest } from "./acp/elicitation";
@@ -40,7 +40,7 @@ import { formatToolSummary, toDisplayPath } from "./chat/toolFormat";
 import type { ChatRecord } from "./chat/types";
 import { parseCreditsCommandOutput, parseUsageCommandOutput } from "./agent/quota";
 import { displayLineRange, formatAttachedPrompt } from "./chat/prompt";
-import { ChatStore } from "./chat/store";
+import { ChatStore, sanitizeStaleChatRecord } from "./chat/store";
 import { assertReadOnlySql, discoverCursorConversations, loadCursorConversation } from "./cursor/discover";
 import { CursorScanner } from "./cursor/scanner";
 import { buildContinuation, cleanUserText, messagesFromComposer, parseTranscript, titleFrom } from "./cursor/parse";
@@ -1057,4 +1057,62 @@ test("continuation skips internal thoughts and applyTurnUsage does not inflate c
     assert.equal(resolveCompactMilestone(100_000, 200_000), null);
     assert.deepEqual(resolveCompactMilestone(125_000, 200_000), { key: "pct:120000", threshold: 120_000, label: "60%", severity: "warn" });
     assert.deepEqual(resolveCompactMilestone(175_000, 200_000), { key: "pct:170000", threshold: 170_000, label: "85%", severity: "danger" });
+});
+
+test("ChatStore sanitizes stale active states on reload and flushes synchronously on shutdown", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-stale-"));
+    try {
+        const store = new ChatStore(root);
+        await store.load();
+        const chat = store.create({
+            title: "中断测试",
+            messages: [
+                { id: "u1", role: "user", text: "跑个命令" },
+                { id: "t1", role: "thought", title: "思考", status: "in_progress", startedAt: 1_000, text: "..." },
+                { id: "tool1", role: "tool", title: "运行测试", status: "pending", startedAt: 2_000, text: "" },
+                { id: "tool2", role: "tool", title: "已完成", status: "completed", startedAt: 500, finishedAt: 900, text: "ok" },
+            ],
+        });
+        await store.save(chat);
+
+        // Reload via fresh store instance (simulates restarting VS Code after crash or close)
+        const reloadedStore = new ChatStore(root);
+        await reloadedStore.load();
+        const restored = await reloadedStore.get(chat.id);
+        assert.ok(restored);
+        assert.equal(restored.messages[1].status, "cancelled");
+        assert.ok((restored.messages[1].finishedAt ?? 0) >= 1_000);
+        assert.equal(restored.messages[2].status, "cancelled");
+        assert.ok((restored.messages[2].finishedAt ?? 0) >= 2_000);
+        assert.equal(restored.messages[3].status, "completed");
+        assert.equal(restored.messages[3].finishedAt, 900);
+
+        // Synchronous save on dispose finalizes active items directly on disk
+        restored.messages.push({ id: "tool3", role: "tool", title: "新工具", status: "in_progress", startedAt: 5_000, text: "" });
+        sanitizeStaleChatRecord(restored, 6_000);
+        reloadedStore.saveSync(restored);
+        const raw = JSON.parse(fs.readFileSync(path.join(root, `${chat.id}.json`), "utf8")) as ChatRecord;
+        assert.equal(raw.messages.at(-1)?.status, "cancelled");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("AcpConnection rejects pending request and fires exitHandler when process exits unexpectedly", async () => {
+    const conn = new AcpConnection(process.execPath, ["-e", "setTimeout(() => process.exit(1), 60);"], {
+        cwd: process.cwd(),
+        env: process.env,
+    });
+    let exitedCode: number | null | undefined;
+    let exitFired = false;
+    conn.setExitHandler((code) => {
+        exitFired = true;
+        exitedCode = code;
+    });
+
+    await assert.rejects(() => conn.request("session/prompt", { sessionId: "s1", prompt: [] }), /退出|断开|关闭/);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(exitFired, true);
+    assert.ok(exitedCode === 1 || exitedCode === null);
+    conn.dispose();
 });
