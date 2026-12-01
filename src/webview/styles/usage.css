@@ -18,8 +18,8 @@
 .usage-pill:hover,
 .usage-pill.active {
   border-color: var(--line);
-  background: var(--hover);
-  color: var(--ink);
+  background: var(--tonal-container);
+  color: var(--on-tonal);
 }
 
 .usage-pill-dot {
@@ -50,8 +50,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 10px 7px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--line);
+  background: var(--container-high);
 }
 
 .usage-head-left {
@@ -63,7 +64,7 @@
 
 .usage-head-title {
   color: var(--ink);
-  font-size: 12px;
+  font-size: var(--title-size);
   font-weight: 600;
   white-space: nowrap;
 }
@@ -197,8 +198,8 @@
   gap: 2px;
   padding: 5px 8px;
   border: 0;
-  border-radius: 0;
-  background: var(--panel-bg);
+  border-radius: var(--radius);
+  background: var(--container-high);
 }
 
 .usage-metric-label {

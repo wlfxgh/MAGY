@@ -10,8 +10,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 10px 6px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--line);
+  background: var(--container-high);
 }
 
 .history-head-left {
@@ -23,7 +24,7 @@
 
 .history-head-title {
   color: var(--ink);
-  font-size: 12px;
+  font-size: var(--title-size);
   font-weight: 600;
 }
 
@@ -113,8 +114,8 @@
 
 .history-scope-btn.active {
   border-color: color-mix(in srgb, var(--vscode-button-background) 55%, var(--line));
-  background: color-mix(in srgb, var(--vscode-button-background) 16%, transparent);
-  color: var(--ink);
+  background: var(--tonal-container);
+  color: var(--on-tonal);
   font-weight: 600;
 }
 
@@ -125,8 +126,8 @@
   margin: 6px 8px 4px;
   padding: 0 8px;
   border: 1px solid var(--line);
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--ink) 4%, var(--canvas));
+  border-radius: var(--radius-pill);
+  background: var(--container-high);
   transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
@@ -263,8 +264,8 @@
 }
 
 .history-item.active {
-  border-color: color-mix(in srgb, var(--vscode-button-background) 34%, transparent);
-  background: color-mix(in srgb, var(--vscode-button-background) 12%, transparent);
+  border-color: var(--accent);
+  background: var(--tonal-container);
 }
 
 .history-item-icon {

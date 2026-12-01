@@ -127,8 +127,8 @@ footer > #setup {
   gap: 9px;
   padding: 10px;
   border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--canvas);
+  border-radius: var(--radius);
+  background: var(--container-low);
 }
 
 .setup-step-num {
@@ -537,8 +537,8 @@ body:has(#auth:not([hidden])) #messages.stage > #stage-stack > .status[data-stat
 .empty-title {
   margin: 0 0 6px;
   color: var(--ink);
-  font-size: calc(var(--font-size) + 2px);
-  font-weight: 600;
+  font-size: calc(var(--font-size) + 4px);
+  font-weight: 500;
   letter-spacing: -0.02em;
   line-height: 1.35;
 }
@@ -568,14 +568,15 @@ body:has(#auth:not([hidden])) #messages.stage > #stage-stack > .status[data-stat
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  width: 100%;
-  max-width: none;
+  width: fit-content;
+  max-width: 100%;
   margin: 14px 0 10px;
-  padding: 9px 11px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
+  padding: 10px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-lg) var(--radius-lg) 4px var(--radius-lg);
+  background: var(--tonal-container);
   color: var(--ink);
+  margin-left: auto;
 }
 
 #messages > .msg.user:first-child {
@@ -596,7 +597,7 @@ body:has(#auth:not([hidden])) #messages.stage > #stage-stack > .status[data-stat
 
 .msg.assistant {
   margin: 10px 0 16px;
-  padding: 0 2px;
+  padding: 2px 2px;
 }
 
 .msg.enter {

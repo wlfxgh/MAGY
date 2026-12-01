@@ -4,10 +4,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 34px;
+  height: 40px;
   padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--line);
-  background: var(--canvas);
+  background: var(--container-low);
   user-select: none;
 }
 
@@ -21,10 +21,10 @@
 
 .mark {
   display: inline-block;
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 10px;
   flex-shrink: 0;
-  border-radius: 2px;
+  border-radius: 50% 50% 2px 50%;
   background: var(--accent);
 }
 
@@ -32,7 +32,7 @@
   min-width: 0;
   overflow: hidden;
   color: var(--ink);
-  font-size: 12px;
+  font-size: var(--font-size-md);
   font-weight: 600;
   letter-spacing: -0.01em;
   text-overflow: ellipsis;
@@ -50,9 +50,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
+  height: 30px;
   padding: 0 6px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-pill);
   color: var(--muted);
   font-size: 11.5px;
   line-height: 22px;
@@ -72,8 +72,8 @@
 }
 
 .bar-actions .tool.active {
-  color: var(--ink);
-  background: color-mix(in srgb, var(--ink) 11%, transparent);
+  color: var(--on-tonal);
+  background: var(--tonal-container);
 }
 
 @media (max-width: 440px) {
@@ -91,7 +91,7 @@
 #usage-panel,
 #extensions-panel {
   position: fixed;
-  top: 40px;
+  top: 44px;
   left: 8px;
   right: 8px;
   z-index: 65;
@@ -102,10 +102,10 @@
   margin: 0 auto;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   background: var(--panel-bg);
   color: var(--ink);
-  box-shadow: 0 8px 24px color-mix(in srgb, #000000 30%, transparent);
+  box-shadow: 0 3px 12px color-mix(in srgb, #000 18%, transparent);
 }
 
 #history-panel[hidden],

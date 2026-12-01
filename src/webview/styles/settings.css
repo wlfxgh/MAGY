@@ -10,8 +10,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 10px 7px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--line);
+  background: var(--container-high);
 }
 
 .settings-head-left {
@@ -23,7 +24,7 @@
 
 .settings-head-title {
   color: var(--ink);
-  font-size: 12px;
+  font-size: var(--title-size);
   font-weight: 600;
 }
 
@@ -45,9 +46,9 @@
 .settings-body {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: 8px;
   overflow-y: auto;
-  padding: 2px 12px 12px;
+  padding: 8px;
   min-height: 0;
 }
 
@@ -55,11 +56,11 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 0;
+  padding: 10px;
   border: 0;
-  border-top: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
+  border-top: 0;
+  border-radius: var(--radius);
+  background: var(--container-high);
 }
 
 .settings-group:first-child {
@@ -244,8 +245,8 @@
 
 .settings-seg-btn.active {
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--ink);
+  background: var(--tonal-container);
+  color: var(--on-tonal);
   font-weight: 600;
 }
 

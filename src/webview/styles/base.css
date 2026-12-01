@@ -5,23 +5,30 @@
   --ink: var(--vscode-foreground);
   --sheet: var(--vscode-editor-background);
   --canvas: var(--vscode-sideBar-background);
-  --surface: var(--vscode-input-background, color-mix(in srgb, var(--ink) 4%, var(--canvas)));
+  --surface: var(--container-low);
   --hover: var(--vscode-list-hoverBackground, color-mix(in srgb, var(--ink) 6%, transparent));
-  --panel-bg: var(--vscode-menu-background, var(--vscode-editorWidget-background, var(--sheet)));
+  --panel-bg: var(--container-low);
   --accent: var(--vscode-button-background);
   --accent-ink: var(--vscode-button-foreground);
   --accent-hover: var(--vscode-button-hoverBackground);
   --danger: var(--vscode-errorForeground);
   --warn: #d29922;
   --ok: var(--vscode-charts-green, #4ec9b0);
-  --radius: 6px;
-  --radius-sm: 4px;
+  --radius: 12px;
+  --radius-sm: 8px;
   --magy-font-size: 14px;
   --font-size: var(--magy-font-size, 14px);
   --font-size-md: calc(var(--font-size) - 0.5px);
   --font-size-sm: calc(var(--font-size) - 1.5px);
   --font-size-xs: calc(var(--font-size) - 2.5px);
   --output-line-height: 1.75;
+  --container-low: color-mix(in srgb, var(--ink) 4%, var(--canvas));
+  --container-high: color-mix(in srgb, var(--ink) 8%, var(--canvas));
+  --tonal-container: color-mix(in srgb, var(--accent) 16%, var(--canvas));
+  --on-tonal: var(--ink);
+  --radius-lg: 20px;
+  --radius-pill: 999px;
+  --title-size: calc(var(--font-size) + 1px);
 }
 
 body.vscode-dark,
@@ -32,7 +39,7 @@ body.vscode-high-contrast {
 body.vscode-light {
   color-scheme: light;
   --border: color-mix(in srgb, var(--ink) 16%, transparent);
-  --surface: var(--vscode-editor-background, #ffffff);
+  --surface: var(--container-low);
   --warn: #9a6700;
 }
 
@@ -111,6 +118,7 @@ button.primary, #send {
   border-color: transparent;
   background: var(--vscode-button-background);
   color: var(--vscode-button-foreground);
+  border-radius: var(--radius-pill);
 }
 
 button.primary:hover, #send:hover {
