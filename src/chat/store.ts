@@ -1,8 +1,21 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import * as fsSync from "node:fs";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ChatMeta, ChatRecord, StoredMessage } from "./types";
+import { asRecord } from "../util";
+import type { ChatMeta, ChatRecord, ChatTokenStats, StoredMessage } from "./types";
+
+const SESSION_TOKEN_STATS_KEY = "magy.sessionTokenStats";
+const MAX_CACHED_SESSION_STATS = 120;
+
+export interface MementoLike {
+    get<T>(key: string): T | undefined;
+    update(key: string, value: unknown): PromiseLike<void> | void;
+}
+
+interface CachedTokenEntry {
+    stats: ChatTokenStats;
+    updatedAt: number;
+}
 
 /** Finalizes any leftover `in_progress`/`pending` thought or tool items from a previous run. */
 export function sanitizeStaleChatRecord(record: ChatRecord, now = Date.now()): boolean {
@@ -23,188 +36,251 @@ export function sanitizeStaleChatRecord(record: ChatRecord, now = Date.now()): b
     return changed;
 }
 
-interface IndexFile {
-    activeId: string;
-    chats: ChatMeta[];
-}
-
-export class ChatStore {
-    private index: IndexFile = { activeId: "", chats: [] };
-    private readonly cache = new Map<string, ChatRecord>();
-
-    constructor(private readonly root: string) {}
-
-    async load(): Promise<void> {
-        await fs.mkdir(this.root, { recursive: true });
-        try {
-            const parsed = JSON.parse(await fs.readFile(this.indexFile(), "utf8")) as IndexFile;
-            const rawChats = Array.isArray(parsed.chats) ? parsed.chats : [];
-            let backfilled = false;
-            const chats: ChatMeta[] = [];
-            for (const item of rawChats) {
-                if (item && typeof item.id === "string" && (item.count === undefined || item.preview === undefined)) {
-                    try {
-                        const record = JSON.parse(await fs.readFile(this.chatFile(safeId(item.id)), "utf8")) as ChatRecord;
-                        chats.push(metaFromRecord(record));
-                        backfilled = true;
-                        continue;
-                    } catch {
-                        // Fall through to keep existing entry
-                    }
-                }
-                chats.push(item);
-            }
-            this.index = {
-                activeId: typeof parsed.activeId === "string" ? parsed.activeId : "",
-                chats,
-            };
-            if (backfilled) {
-                await this.writeIndex();
-            }
-        } catch {
-            this.index = { activeId: "", chats: [] };
-        }
-    }
-
-    list(): ChatMeta[] {
-        return [...this.index.chats].sort((left, right) => right.updatedAt - left.updatedAt);
-    }
-
-    activeId(): string {
-        return this.index.activeId;
-    }
-
-    peek(id: string): ChatRecord | undefined {
-        return this.cache.get(id);
-    }
-
-    async get(id: string): Promise<ChatRecord | undefined> {
-        const safe = safeId(id);
-        const cached = this.cache.get(safe);
-        if (cached) {
-            return cached;
-        }
-        try {
-            const record = JSON.parse(await fs.readFile(this.chatFile(safe), "utf8")) as ChatRecord;
-            if (sanitizeStaleChatRecord(record)) {
-                this.upsertMeta(record);
-                void fs.writeFile(this.chatFile(safe), JSON.stringify(record), "utf8").catch(() => undefined);
-            }
-            this.cache.set(safe, record);
-            return record;
-        } catch {
-            return undefined;
-        }
-    }
-
-    create(partial: Partial<ChatRecord> = {}): ChatRecord {
-        const now = Date.now();
-        const record: ChatRecord = {
-            id: randomUUID(),
-            title: partial.title || "新对话",
-            createdAt: now,
-            updatedAt: now,
-            imported: partial.imported,
-            acpSessionId: partial.acpSessionId,
-            needsContext: partial.needsContext ?? false,
-            contextText: partial.contextText,
-            tokenStats: partial.tokenStats,
-            messages: partial.messages ?? [],
-        };
-        this.cache.set(record.id, record);
-        this.upsertMeta(record);
-        this.index.activeId = record.id;
-        return record;
-    }
-
-    async save(record: ChatRecord): Promise<void> {
-        record.updatedAt = Date.now();
-        this.cache.set(record.id, record);
-        this.upsertMeta(record);
-        await fs.mkdir(this.root, { recursive: true });
-        await fs.writeFile(this.chatFile(record.id), JSON.stringify(record), "utf8");
-        await this.writeIndex();
-    }
-
-    /** Synchronously flushes a chat record during extension host shutdown so active states are finalized on disk. */
-    saveSync(record: ChatRecord): void {
-        record.updatedAt = Date.now();
-        this.cache.set(record.id, record);
-        this.upsertMeta(record);
-        fsSync.mkdirSync(this.root, { recursive: true });
-        fsSync.writeFileSync(this.chatFile(record.id), JSON.stringify(record), "utf8");
-        fsSync.writeFileSync(this.indexFile(), JSON.stringify(this.index), "utf8");
-    }
-
-    setActive(id: string): void {
-        this.index.activeId = id;
-    }
-
-    async rememberActive(): Promise<void> {
-        await this.writeIndex();
-    }
-
-    async remove(id: string): Promise<void> {
-        const safe = safeId(id);
-        this.cache.delete(safe);
-        this.index.chats = this.index.chats.filter((item) => item.id !== safe);
-        if (this.index.activeId === safe) {
-            this.index.activeId = this.index.chats[0]?.id ?? "";
-        }
-        await fs.rm(this.chatFile(safe), { force: true });
-        await this.writeIndex();
-    }
-
-    private upsertMeta(record: ChatRecord): void {
-        const meta = metaFromRecord(record);
-        const index = this.index.chats.findIndex((item) => item.id === record.id);
-        if (index >= 0) {
-            this.index.chats[index] = meta;
-        } else {
-            this.index.chats.unshift(meta);
-        }
-    }
-
-    private async writeIndex(): Promise<void> {
-        await fs.writeFile(this.indexFile(), JSON.stringify(this.index), "utf8");
-    }
-
-    private indexFile(): string {
-        return path.join(this.root, "index.json");
-    }
-
-    private chatFile(id: string): string {
-        return path.join(this.root, `${safeId(id)}.json`);
-    }
-}
-
-function metaFromRecord(record: ChatRecord): ChatMeta {
-    const msgs = Array.isArray(record.messages) ? record.messages : [];
-    const dialogue = msgs.filter((m) => m.role === "user" || m.role === "assistant");
-    const lastUser = [...msgs].reverse().find((m) => m.role === "user" && m.text.trim());
-    const fallback = msgs.find((m) => (m.role === "user" || m.role === "assistant") && m.text.trim());
-    const rawPreview = (lastUser?.text || fallback?.text || "").replace(/\s+/g, " ").trim();
-    const preview = rawPreview.length > 72 ? `${rawPreview.slice(0, 72)}...` : rawPreview;
-    const tokenTotal = record.tokenStats?.total?.totalTokens || record.tokenStats?.contextUsed || 0;
+/** Creates an in-memory conversation state object backed by AGY ACP sessions. */
+export function createDraftChat(partial: Partial<ChatRecord> = {}): ChatRecord {
+    const now = Date.now();
+    const id = partial.id || partial.acpSessionId || randomUUID();
     return {
-        id: record.id,
-        title: record.title,
-        updatedAt: record.updatedAt,
-        imported: record.imported,
-        acpSessionId: record.acpSessionId,
-        count: dialogue.length,
-        preview,
-        totalTokens: tokenTotal > 0 ? tokenTotal : undefined,
+        id,
+        title: partial.title || "新对话",
+        createdAt: partial.createdAt ?? now,
+        updatedAt: partial.updatedAt ?? now,
+        cwd: partial.cwd,
+        inWorkspace: partial.inWorkspace ?? true,
+        imported: partial.imported,
+        acpSessionId: partial.acpSessionId,
+        draft: partial.draft ?? !partial.acpSessionId,
+        needsContext: partial.needsContext ?? false,
+        contextText: partial.contextText,
+        tokenStats: partial.tokenStats,
+        messages: partial.messages ?? [],
     };
 }
 
-function safeId(id: string): string {
-    if (!/^[0-9a-f-]{36}$/i.test(id)) {
-        throw new Error("无效的对话编号");
+/** Normalizes ACP session working directory strings (e.g. `/c:/repo` -> `c:\repo` on Windows). */
+export function normalizeSessionCwd(raw?: string): string {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) {
+        return "";
     }
-    return id;
+    const stripped = trimmed.replace(/^\/([A-Za-z]:[\\/]?)/, "$1");
+    const isWin = /^[A-Za-z]:/.test(stripped) || stripped.startsWith("\\\\") || process.platform === "win32";
+    const normalized = (isWin ? path.win32 : path.posix).normalize(stripped);
+    if (isWin) {
+        return normalized.length > 3 ? normalized.replace(/[\\/]+$/, "") : normalized;
+    }
+    return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
 }
 
+/** Checks whether an ACP session `cwd` belongs to any of the opened workspace roots. */
+export function isCwdInWorkspace(sessionCwd: string | undefined, workspaceRoots: readonly string[]): boolean {
+    if (!workspaceRoots.length) {
+        return true;
+    }
+    const normSession = normalizeSessionCwd(sessionCwd);
+    if (!normSession) {
+        return false;
+    }
+    const isWin = /^[A-Za-z]:/.test(normSession) || process.platform === "win32";
+    const ops = isWin ? path.win32 : path.posix;
+    const target = isWin ? normSession.toLowerCase() : normSession;
+    for (const rootRaw of workspaceRoots) {
+        const normRoot = normalizeSessionCwd(rootRaw);
+        if (!normRoot) {
+            continue;
+        }
+        const root = isWin ? normRoot.toLowerCase() : normRoot;
+        const rel = ops.relative(root, target);
+        if (rel === "" || (!rel.startsWith("..") && !ops.isAbsolute(rel))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Parses one page of ACP `session/list` response into sorted `ChatMeta` items. */
+export function parseAcpSessionList(
+    raw: unknown,
+    workspaceRoots: readonly string[],
+    statsFor?: (sessionId: string) => ChatTokenStats | undefined,
+): { sessions: ChatMeta[]; nextCursor?: string } {
+    const record = asRecord(raw);
+    const items = Array.isArray(record.sessions) ? record.sessions : [];
+    const sessions: ChatMeta[] = [];
+    for (const entry of items) {
+        const item = asRecord(entry);
+        const sessionId = typeof item.sessionId === "string" ? item.sessionId.trim() : "";
+        if (!sessionId) {
+            continue;
+        }
+        const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : "未命名对话";
+        const cwd = normalizeSessionCwd(typeof item.cwd === "string" ? item.cwd : undefined);
+        const updatedAt = parseTimestampMs(item.updatedAt);
+        const stats = statsFor?.(sessionId);
+        const totalTokens = stats?.total?.totalTokens || stats?.contextUsed || 0;
+        sessions.push({
+            id: sessionId,
+            acpSessionId: sessionId,
+            title,
+            cwd: cwd || undefined,
+            inWorkspace: isCwdInWorkspace(cwd, workspaceRoots),
+            updatedAt,
+            totalTokens: totalTokens > 0 ? totalTokens : undefined,
+        });
+    }
+    const nextCursor = typeof record.nextCursor === "string" && record.nextCursor.trim()
+        ? record.nextCursor.trim()
+        : undefined;
+    return { sessions, nextCursor };
+}
+
+/** Merges listed AGY sessions with active in-memory session updates and sorts newest first. */
+export function mergeSessionLists(
+    listed: readonly ChatMeta[],
+    active: ChatRecord | undefined,
+    workspaceRoots: readonly string[],
+): ChatMeta[] {
+    const byId = new Map<string, ChatMeta>();
+    for (const item of listed) {
+        if (!item?.id) {
+            continue;
+        }
+        byId.set(item.id, item);
+    }
+    if (active) {
+        const remoteId = active.acpSessionId;
+        const hasDialogue = active.messages.some((m) => m.role === "user" || m.role === "assistant");
+        if (remoteId && byId.has(remoteId)) {
+            const existing = byId.get(remoteId)!;
+            const totalTokens = active.tokenStats?.total?.totalTokens || active.tokenStats?.contextUsed || existing.totalTokens || 0;
+            const keepActiveTitle = active.title && active.title !== "新对话" && active.title !== "未命名对话";
+            byId.set(remoteId, {
+                ...existing,
+                title: keepActiveTitle ? active.title : existing.title,
+                updatedAt: Math.max(existing.updatedAt, active.updatedAt),
+                totalTokens: totalTokens > 0 ? totalTokens : undefined,
+            });
+        } else if (hasDialogue && (!active.draft || Boolean(remoteId))) {
+            const id = remoteId || active.id;
+            const cwd = normalizeSessionCwd(active.cwd) || normalizeSessionCwd(workspaceRoots[0]);
+            const totalTokens = active.tokenStats?.total?.totalTokens || active.tokenStats?.contextUsed || 0;
+            byId.set(id, {
+                id,
+                acpSessionId: remoteId,
+                title: active.title || "新对话",
+                cwd: cwd || undefined,
+                inWorkspace: isCwdInWorkspace(cwd, workspaceRoots),
+                imported: active.imported,
+                updatedAt: active.updatedAt,
+                totalTokens: totalTokens > 0 ? totalTokens : undefined,
+            });
+        }
+    }
+    return [...byId.values()].sort((left, right) => right.updatedAt - left.updatedAt);
+}
+
+/** Lightweight per-session token/cost metadata cache (never stores message contents). */
+export class TokenStatsCache {
+    private map = new Map<string, CachedTokenEntry>();
+
+    constructor(private readonly storage: MementoLike) {
+        const raw = storage.get<Record<string, CachedTokenEntry>>(SESSION_TOKEN_STATS_KEY);
+        if (raw && typeof raw === "object") {
+            for (const [key, entry] of Object.entries(raw)) {
+                if (key && entry && typeof entry === "object" && entry.stats) {
+                    this.map.set(key, entry);
+                }
+            }
+        }
+    }
+
+    get(sessionId: string): ChatTokenStats | undefined {
+        const entry = this.map.get(sessionId);
+        return entry ? structuredClone(entry.stats) : undefined;
+    }
+
+    set(sessionId: string, stats: ChatTokenStats): void {
+        if (!sessionId) {
+            return;
+        }
+        this.map.set(sessionId, {
+            stats: structuredClone(stats),
+            updatedAt: stats.updatedAt || Date.now(),
+        });
+        this.trim();
+        void this.persist();
+    }
+
+    delete(sessionId: string): void {
+        if (!sessionId || !this.map.delete(sessionId)) {
+            return;
+        }
+        void this.persist();
+    }
+
+    private trim(): void {
+        if (this.map.size <= MAX_CACHED_SESSION_STATS) {
+            return;
+        }
+        const sorted = [...this.map.entries()].sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+        this.map = new Map(sorted.slice(0, MAX_CACHED_SESSION_STATS));
+    }
+
+    private persist(): PromiseLike<void> | void {
+        return this.storage.update(SESSION_TOKEN_STATS_KEY, Object.fromEntries(this.map));
+    }
+}
+
+/** Validates an AGY session ID before passing to CLI subcommands. */
+export function isSafeSessionId(id: string): boolean {
+    return /^[0-9a-f-]{8,64}$/i.test(id) && !id.startsWith("-");
+}
+
+/** Deletes a saved AGY conversation on disk via `agy conversations clean --yes <id>`. */
+export function deleteAgyConversation(
+    binary: string,
+    sessionId: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+): Promise<void> {
+    if (!isSafeSessionId(sessionId)) {
+        return Promise.reject(new Error("无效的会话编号"));
+    }
+    return new Promise((resolve, reject) => {
+        execFile(binary, ["conversations", "clean", "--yes", sessionId], {
+            cwd,
+            env,
+            windowsHide: true,
+            timeout: 15000,
+        }, (error, stdout, stderr) => {
+            if (!error) {
+                resolve();
+                return;
+            }
+            const combined = `${stdout || ""}\n${stderr || ""}`.trim();
+            if (/not found/i.test(combined)) {
+                resolve();
+                return;
+            }
+            reject(new Error(combined || error.message));
+        });
+    });
+}
+
+/** Constructs an in-memory `StoredMessage` with a fresh UUID. */
 export function blankMessage(role: StoredMessage["role"], text: string, extra: Partial<StoredMessage> = {}): StoredMessage {
     return { id: randomUUID(), role, text, ...extra };
+}
+
+function parseTimestampMs(value: unknown): number {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        return value;
+    }
+    if (typeof value === "string" && value.trim()) {
+        const parsed = Date.parse(value.trim());
+        if (Number.isFinite(parsed) && parsed > 0) {
+            return parsed;
+        }
+    }
+    return 0;
 }

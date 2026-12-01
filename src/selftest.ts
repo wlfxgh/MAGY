@@ -40,7 +40,18 @@ import { formatToolSummary, toDisplayPath } from "./chat/toolFormat";
 import type { ChatRecord } from "./chat/types";
 import { parseCreditsCommandOutput, parseUsageCommandOutput } from "./agent/quota";
 import { displayLineRange, formatAttachedPrompt } from "./chat/prompt";
-import { ChatStore, sanitizeStaleChatRecord } from "./chat/store";
+import { applyReplayUpdate, finalizeReplay } from "./chat/sessionReplay";
+import {
+    createDraftChat,
+    isCwdInWorkspace,
+    isSafeSessionId,
+    mergeSessionLists,
+    normalizeSessionCwd,
+    parseAcpSessionList,
+    sanitizeStaleChatRecord,
+    TokenStatsCache,
+    type MementoLike,
+} from "./chat/store";
 import { assertReadOnlySql, discoverCursorConversations, loadCursorConversation } from "./cursor/discover";
 import { CursorScanner } from "./cursor/scanner";
 import { buildContinuation, cleanUserText, messagesFromComposer, parseTranscript, titleFrom } from "./cursor/parse";
@@ -151,23 +162,16 @@ test("frame decoder reads newline json and content length frames", () => {
     assert.equal((second[0] as { id: number }).id, 1);
 });
 
-test("chat store remove deletes file and index entry cleanly", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-store-"));
-    try {
-        const store = new ChatStore(root);
-        await store.load();
-        const first = store.create({ title: "第一个" });
-        await store.save(first);
-        const second = store.create({ title: "第二个" });
-        await store.save(second);
-        assert.equal(store.list().length, 2);
-        await store.remove(second.id);
-        assert.equal(store.list().length, 1);
-        assert.equal(store.list()[0].id, first.id);
-        assert.equal(await store.get(second.id), undefined);
-    } finally {
-        fs.rmSync(root, { recursive: true, force: true });
-    }
+test("normalizeSessionCwd and isCwdInWorkspace handle Windows drive paths and subdirectories", () => {
+    assert.equal(normalizeSessionCwd("/c:/Project/Mine/mine-demo/magy/"), "c:\\Project\\Mine\\mine-demo\\magy");
+    assert.equal(normalizeSessionCwd("C:/Project/Work/"), "C:\\Project\\Work");
+    assert.equal(isCwdInWorkspace("/c:/Project/Mine/mine-demo/magy", ["C:\\Project\\Mine\\mine-demo\\magy"]), true);
+    assert.equal(isCwdInWorkspace("/c:/Project/Mine/mine-demo/magy/src", ["C:\\Project\\Mine\\mine-demo\\magy"]), true);
+    assert.equal(isCwdInWorkspace("/C:/Project/Work", ["C:\\Project\\Mine\\mine-demo\\magy"]), false);
+    assert.equal(isCwdInWorkspace("", ["C:\\Project\\Mine"]), false);
+    assert.equal(isCwdInWorkspace("/C:/Project/Work", []), true);
+    assert.equal(isSafeSessionId("44491015-3c77-4036-a6e1-1d2e574a139d"), true);
+    assert.equal(isSafeSessionId("--all"), false);
 });
 
 test("readPromptUsage and mergeTokenUsage normalize camelCase, snake_case and accumulate", () => {
@@ -311,46 +315,74 @@ test("parseCreditsCommandOutput extracts remaining credits and upgrade uri", () 
     assert.equal(parsed.upgradeUri, "https://antigravity.google/g1-upgrade");
 });
 
-test("chat store persists tokenStats and exposes totalTokens in ChatMeta", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-token-store-"));
-    try {
-        const store = new ChatStore(root);
-        await store.load();
-        const chat = store.create({ title: "Token 统计测试" });
-        chat.tokenStats = {
-            contextUsed: 10809,
-            contextSize: 1048576,
-            total: {
-                inputTokens: 10787,
-                outputTokens: 22,
-                cachedReadTokens: 0,
-                cachedWriteTokens: 0,
-                thoughtTokens: 20,
-                totalTokens: 10809,
-            },
-            lastTurn: {
-                inputTokens: 10787,
-                outputTokens: 22,
-                cachedReadTokens: 0,
-                cachedWriteTokens: 0,
-                thoughtTokens: 20,
-                totalTokens: 10809,
-            },
-            turns: 1,
-            updatedAt: Date.now(),
-        };
-        await store.save(chat);
+function makeMemoryMemento(): MementoLike & { dump(): Record<string, unknown> } {
+    const data: Record<string, unknown> = {};
+    return {
+        get<T>(key: string): T | undefined {
+            return data[key] as T | undefined;
+        },
+        update(key: string, value: unknown): void {
+            data[key] = value;
+        },
+        dump(): Record<string, unknown> {
+            return data;
+        },
+    };
+}
 
-        const reloaded = new ChatStore(root);
-        await reloaded.load();
-        const metas = reloaded.list();
-        assert.equal(metas[0].totalTokens, 10809);
-        const restored = await reloaded.get(chat.id);
-        assert.equal(restored?.tokenStats?.contextUsed, 10809);
-        assert.equal(restored?.tokenStats?.turns, 1);
-    } finally {
-        fs.rmSync(root, { recursive: true, force: true });
-    }
+test("TokenStatsCache, parseAcpSessionList, and mergeSessionLists sync AGY sessions and token totals", () => {
+    const memento = makeMemoryMemento();
+    const cache = new TokenStatsCache(memento);
+    cache.set("sess-cli-1", {
+        contextUsed: 10809,
+        contextSize: 1048576,
+        total: {
+            inputTokens: 10787,
+            outputTokens: 22,
+            cachedReadTokens: 0,
+            cachedWriteTokens: 0,
+            thoughtTokens: 20,
+            totalTokens: 10809,
+        },
+        turns: 1,
+        updatedAt: 2_000,
+    });
+
+    const parsed = parseAcpSessionList({
+        sessions: [
+            {
+                sessionId: "sess-cli-1",
+                cwd: "/c:/Project/Mine/mine-demo/magy",
+                title: "CLI 对话",
+                updatedAt: "2026-11-30T09:00:00Z",
+            },
+            {
+                sessionId: "sess-other",
+                cwd: "/C:/Project/Work",
+                title: "别的项目",
+                updatedAt: "2026-11-30T09:10:00Z",
+            },
+        ],
+        nextCursor: "page-2",
+    }, ["c:\\Project\\Mine\\mine-demo\\magy"], (id) => cache.get(id));
+
+    assert.equal(parsed.nextCursor, "page-2");
+    assert.equal(parsed.sessions.length, 2);
+    assert.equal(parsed.sessions[0].inWorkspace, true);
+    assert.equal(parsed.sessions[0].totalTokens, 10809);
+    assert.equal(parsed.sessions[1].inWorkspace, false);
+
+    // Empty unsent draft does not appear in merged history
+    const emptyDraft = createDraftChat({ title: "新对话", cwd: "c:\\Project\\Mine\\mine-demo\\magy" });
+    const mergedEmpty = mergeSessionLists(parsed.sessions, emptyDraft, ["c:\\Project\\Mine\\mine-demo\\magy"]);
+    assert.equal(mergedEmpty.length, 2);
+    assert.equal(mergedEmpty[0].id, "sess-other");
+
+    // Reload TokenStatsCache from memento and merge active running chat
+    const reloaded = new TokenStatsCache(memento);
+    assert.equal(reloaded.get("sess-cli-1")?.contextUsed, 10809);
+    reloaded.delete("sess-cli-1");
+    assert.equal(reloaded.get("sess-cli-1"), undefined);
 });
 
 test("countDiffLines computes accurate line additions and deletions", () => {
@@ -1059,43 +1091,62 @@ test("continuation skips internal thoughts and applyTurnUsage does not inflate c
     assert.deepEqual(resolveCompactMilestone(175_000, 200_000), { key: "pct:170000", threshold: 170_000, label: "85%", severity: "danger" });
 });
 
-test("ChatStore sanitizes stale active states on reload and flushes synchronously on shutdown", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-stale-"));
-    try {
-        const store = new ChatStore(root);
-        await store.load();
-        const chat = store.create({
-            title: "中断测试",
-            messages: [
-                { id: "u1", role: "user", text: "跑个命令" },
-                { id: "t1", role: "thought", title: "思考", status: "in_progress", startedAt: 1_000, text: "..." },
-                { id: "tool1", role: "tool", title: "运行测试", status: "pending", startedAt: 2_000, text: "" },
-                { id: "tool2", role: "tool", title: "已完成", status: "completed", startedAt: 500, finishedAt: 900, text: "ok" },
-            ],
-        });
-        await store.save(chat);
+test("applyReplayUpdate and finalizeReplay reconstruct CLI sessions without live timers", () => {
+    const chat = createDraftChat({ id: "sess-replay", acpSessionId: "sess-replay", draft: false });
+    const roots = ["c:\\Project\\Mine\\mine-demo\\magy"];
 
-        // Reload via fresh store instance (simulates restarting VS Code after crash or close)
-        const reloadedStore = new ChatStore(root);
-        await reloadedStore.load();
-        const restored = await reloadedStore.get(chat.id);
-        assert.ok(restored);
-        assert.equal(restored.messages[1].status, "cancelled");
-        assert.ok((restored.messages[1].finishedAt ?? 0) >= 1_000);
-        assert.equal(restored.messages[2].status, "cancelled");
-        assert.ok((restored.messages[2].finishedAt ?? 0) >= 2_000);
-        assert.equal(restored.messages[3].status, "completed");
-        assert.equal(restored.messages[3].finishedAt, 900);
+    applyReplayUpdate(chat, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "第一句" } }, roots);
+    applyReplayUpdate(chat, { sessionUpdate: "user_message_chunk", content: { type: "text", text: " 补充" } }, roots);
+    applyReplayUpdate(chat, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "分析代码中" } }, roots);
+    applyReplayUpdate(chat, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_1",
+        name: "run_command",
+        args: { CommandLine: "npm run lint" },
+        status: "completed",
+        kind: "execute",
+        title: "Execute npm run lint",
+        rawOutput: { exitCode: 0, stdout: "ok" },
+    }, roots);
+    applyReplayUpdate(chat, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已通过检查" } }, roots);
+    applyReplayUpdate(chat, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "第二轮" } }, roots);
+    applyReplayUpdate(chat, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_2",
+        name: "run_command",
+        status: "in_progress",
+        kind: "execute",
+        title: "Interrupted",
+    }, roots);
+    applyReplayUpdate(chat, { sessionUpdate: "session_info_update", title: "CLI 重建标题" }, roots);
+    finalizeReplay(chat);
 
-        // Synchronous save on dispose finalizes active items directly on disk
-        restored.messages.push({ id: "tool3", role: "tool", title: "新工具", status: "in_progress", startedAt: 5_000, text: "" });
-        sanitizeStaleChatRecord(restored, 6_000);
-        reloadedStore.saveSync(restored);
-        const raw = JSON.parse(fs.readFileSync(path.join(root, `${chat.id}.json`), "utf8")) as ChatRecord;
-        assert.equal(raw.messages.at(-1)?.status, "cancelled");
-    } finally {
-        fs.rmSync(root, { recursive: true, force: true });
-    }
+    assert.equal(chat.title, "CLI 重建标题");
+    assert.equal(chat.messages.length, 6);
+    assert.equal(chat.messages[0].role, "user");
+    assert.equal(chat.messages[0].text, "第一句 补充");
+    assert.equal(chat.messages[1].role, "thought");
+    assert.equal(chat.messages[1].status, "completed");
+    assert.equal(chat.messages[1].startedAt, undefined);
+    assert.equal(chat.messages[2].role, "tool");
+    assert.equal(chat.messages[2].title, "npm run lint");
+    assert.equal(chat.messages[2].status, "completed");
+    assert.equal(chat.messages[3].role, "assistant");
+    assert.equal(chat.messages[3].text, "已通过检查");
+    assert.equal(chat.messages[4].role, "user");
+    assert.equal(chat.messages[4].text, "第二轮");
+    assert.equal(chat.messages[5].role, "tool");
+    assert.equal(chat.messages[5].status, "cancelled");
+
+    const stale = createDraftChat({
+        messages: [
+            { id: "t1", role: "thought", title: "思考", status: "in_progress", startedAt: 1_000, text: "..." },
+            { id: "tool1", role: "tool", title: "运行测试", status: "pending", startedAt: 2_000, text: "" },
+        ],
+    });
+    assert.equal(sanitizeStaleChatRecord(stale, 6_000), true);
+    assert.equal(stale.messages[0].status, "cancelled");
+    assert.equal(stale.messages[1].status, "cancelled");
 });
 
 test("AcpConnection rejects pending request and fires exitHandler when process exits unexpectedly", async () => {

@@ -74,6 +74,7 @@ const ui: UiState = {
     openPicker: null,
     elicitationId: "",
     historyQuery: "",
+    historyScope: "workspace",
     historyIndex: -1,
     historyConfirmId: "",
     historyConfirmTimer: 0,
@@ -172,6 +173,7 @@ function setHistoryOpen(open: boolean): void {
     }
     renderHistory(historyCtx);
     if (next) {
+        vscode.postMessage({ type: "refreshHistory" });
         const searchInput = historyEl.querySelector<HTMLInputElement>(".history-search");
         if (searchInput) {
             requestAnimationFrame(() => searchInput.focus());
@@ -1376,7 +1378,7 @@ function renderBarTitle(): void {
         return;
     }
     const chat = (ui.state.chats || []).find((item) => item.id === ui.state.activeId);
-    const title = chat && chat.title ? chat.title : "新对话";
+    const title = ui.state.activeTitle || (chat && chat.title) || "新对话";
     if (name.textContent !== title) {
         name.textContent = title;
     }

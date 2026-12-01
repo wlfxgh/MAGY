@@ -20,7 +20,8 @@ MAGY 是一个 VS Code / Cursor 侧边栏扩展，通过 ACP（`agy acp`）集�
   - `extensions.ts`：管理全局/工作区 `mcp_config.json` 与 `SKILL.md` / `skills.json` 的读写、开关与 ACP `mcpServers` 载荷转换。
 - `src/chat/`:
   - `controller.ts`：主协调器（ACP 会话生命周期、流式消息更新、权限与表单排队、消息转发）。
-  - `store.ts`：工作区持久化对话列表与索引（`chats/index.json`）。
+  - `store.ts`：AGY ACP 会话列表解析、工作区路径匹配、`TokenStatsCache` 轻量缓存及 `agy conversations clean` 删除封装。
+  - `sessionReplay.ts`：ACP `session/load` 历史回放与工具更新规范化重建。
   - `prompt.ts`：格式化代码选区/文件/目录附件到 Prompt。
   - `pricing.ts`：计算缓存命中率、模型 API 参考花费与缓存节省额度。
   - `tokenStats.ts`：维护对话上下文占用与累计 Token/花费统计。

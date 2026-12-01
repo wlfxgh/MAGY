@@ -1,4 +1,4 @@
-import { ICON_CHAT, ICON_CLOSE, ICON_DELETE, ICON_EXPORT, ICON_IMPORT, ICON_PLUS, ICON_SEARCH } from "./icons";
+import { ICON_CHAT, ICON_CLOSE, ICON_DELETE, ICON_EXPORT, ICON_IMPORT, ICON_PLUS, ICON_REFRESH, ICON_SEARCH } from "./icons";
 import type { ChatMeta, UiState, VsCodeApi } from "./types";
 import { formatRelativeTime, formatTime, formatTokenCount, historyBucket } from "./utils";
 
@@ -19,10 +19,16 @@ export function renderHistory(ctx: HistoryContext): void {
         return;
     }
     const chats = Array.isArray(ui.state.chats) ? ui.state.chats : [];
+    const workspaceChats = chats.filter((chat) => chat.inWorkspace !== false);
+    const scopedChats = ui.historyScope === "all" ? chats : workspaceChats;
     const signature = JSON.stringify([
-        chats.map((chat) => [chat.id, chat.title, chat.updatedAt, chat.imported, chat.count, chat.preview, chat.totalTokens]),
+        chats.map((chat) => [chat.id, chat.title, chat.updatedAt, chat.cwd, chat.inWorkspace, chat.imported, chat.count, chat.preview, chat.totalTokens]),
         ui.state.activeId,
+        ui.historyScope,
+        Boolean(ui.state.historyLoading),
+        ui.state.loadingChatId || "",
     ]);
+
     if (!historyEl.querySelector(".history-shell")) {
         historyEl.replaceChildren();
         const shell = document.createElement("div");
@@ -41,6 +47,14 @@ export function renderHistory(ctx: HistoryContext): void {
 
         const headActions = document.createElement("div");
         headActions.className = "history-head-actions";
+        const refreshBtn = document.createElement("button");
+        refreshBtn.type = "button";
+        refreshBtn.className = "history-head-btn history-refresh-btn";
+        refreshBtn.title = "刷新 AGY /resume 会话列表";
+        refreshBtn.innerHTML = ICON_REFRESH;
+        refreshBtn.addEventListener("click", () => {
+            vscode.postMessage({ type: "refreshHistory" });
+        });
         const exportBtn = document.createElement("button");
         exportBtn.type = "button";
         exportBtn.className = "history-head-btn";
@@ -65,8 +79,33 @@ export function renderHistory(ctx: HistoryContext): void {
         closeBtn.setAttribute("aria-label", "关闭历史面板");
         closeBtn.innerHTML = ICON_CLOSE;
         closeBtn.addEventListener("click", () => setHistoryOpen(false));
-        headActions.append(exportBtn, newBtn, closeBtn);
+        headActions.append(refreshBtn, exportBtn, newBtn, closeBtn);
         head.append(headLeft, headActions);
+
+        const scopeBar = document.createElement("div");
+        scopeBar.className = "history-scope-bar";
+        const makeScopeBtn = (scope: "workspace" | "all", label: string): HTMLButtonElement => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "history-scope-btn";
+            btn.dataset.scope = scope;
+            btn.textContent = label;
+            btn.addEventListener("click", () => {
+                if (ui.historyScope === scope) {
+                    return;
+                }
+                ui.historyScope = scope;
+                ui.historyIndex = -1;
+                ui.historyConfirmId = "";
+                ui.historySignature = "";
+                renderHistory(ctx);
+            });
+            return btn;
+        };
+        scopeBar.append(
+            makeScopeBtn("workspace", "当前工作区"),
+            makeScopeBtn("all", "全部会话"),
+        );
 
         const searchWrap = document.createElement("div");
         searchWrap.className = "history-search-wrap";
@@ -76,7 +115,7 @@ export function renderHistory(ctx: HistoryContext): void {
         const searchInput = document.createElement("input");
         searchInput.type = "text";
         searchInput.className = "history-search";
-        searchInput.placeholder = "搜索对话标题或内容...";
+        searchInput.placeholder = "搜索对话标题或目录...";
         searchInput.value = ui.historyQuery;
         const searchClear = document.createElement("button");
         searchClear.type = "button";
@@ -137,19 +176,38 @@ export function renderHistory(ctx: HistoryContext): void {
         const confirmBar = document.createElement("div");
         confirmBar.className = "history-confirm";
         confirmBar.hidden = true;
-        shell.append(head, searchWrap, list, confirmBar);
+        shell.append(head, scopeBar, searchWrap, list, confirmBar);
         historyEl.append(shell);
         ui.historySignature = "";
     }
 
     const countEl = historyEl.querySelector<HTMLElement>(".history-head-count");
     if (countEl) {
-        countEl.textContent = chats.length ? `${chats.length}` : "";
-        countEl.hidden = !chats.length;
+        countEl.textContent = scopedChats.length ? `${scopedChats.length}` : "";
+        countEl.hidden = !scopedChats.length;
+    }
+    const refreshBtnEl = historyEl.querySelector<HTMLButtonElement>(".history-refresh-btn");
+    if (refreshBtnEl) {
+        refreshBtnEl.classList.toggle("spinning", Boolean(ui.state.historyLoading));
+        refreshBtnEl.disabled = Boolean(ui.state.historyLoading);
+    }
+    const scopeBarEl = historyEl.querySelector<HTMLElement>(".history-scope-bar");
+    if (scopeBarEl) {
+        scopeBarEl.hidden = !chats.length;
+    }
+    for (const btn of historyEl.querySelectorAll<HTMLButtonElement>(".history-scope-btn")) {
+        const scope = btn.dataset.scope;
+        if (scope === "workspace") {
+            btn.classList.toggle("active", ui.historyScope === "workspace");
+            btn.textContent = `当前工作区 (${workspaceChats.length})`;
+        } else if (scope === "all") {
+            btn.classList.toggle("active", ui.historyScope === "all");
+            btn.textContent = `全部会话 (${chats.length})`;
+        }
     }
     const searchWrapEl = historyEl.querySelector<HTMLElement>(".history-search-wrap");
     if (searchWrapEl) {
-        searchWrapEl.hidden = chats.length <= 1 && !ui.historyQuery;
+        searchWrapEl.hidden = scopedChats.length <= 1 && !ui.historyQuery;
     }
     const searchInputEl = historyEl.querySelector<HTMLInputElement>(".history-search");
     if (searchInputEl && searchInputEl.value !== ui.historyQuery) {
@@ -188,7 +246,7 @@ export function renderHistoryConfirm(ctx: HistoryContext): void {
     const text = document.createElement("div");
     text.className = "history-confirm-text";
     const name = target.title || "未命名对话";
-    text.textContent = `确定删除「${name}」？删除后不可恢复。`;
+    text.textContent = `确定从 AGY 删除「${name}」？删除后在命令行 /resume 中也会一并移除，无法恢复。`;
     const actions = document.createElement("div");
     actions.className = "history-confirm-actions";
     const cancelBtn = document.createElement("button");
@@ -234,17 +292,50 @@ export function renderHistoryItems(ctx: HistoryContext): void {
     }
     listEl.replaceChildren();
     const chats = Array.isArray(ui.state.chats) ? ui.state.chats : [];
+    const scoped = ui.historyScope === "all"
+        ? chats
+        : chats.filter((chat) => chat.inWorkspace !== false);
+
     if (!chats.length) {
         const empty = document.createElement("div");
         empty.className = "history-empty";
-        empty.innerHTML = '<div class="history-empty-title">暂无历史对话</div><div class="history-empty-note">发送第一条消息或引入 Cursor 对话后，记录会保留在这里。</div>';
+        if (ui.state.historyLoading) {
+            empty.innerHTML = '<div class="history-empty-title">正在读取 AGY /resume 会话...</div><div class="history-empty-note">正在从系统 agy 同步历史对话记录。</div>';
+        } else {
+            empty.innerHTML = '<div class="history-empty-title">暂无 AGY 对话记录</div><div class="history-empty-note">发送消息后会保存在 AGY 中；命令行 agy 的 /resume 会话也会自动显示在这里。</div>';
+        }
         listEl.append(empty);
         return;
     }
+
+    if (!scoped.length && ui.historyScope === "workspace") {
+        const empty = document.createElement("div");
+        empty.className = "history-empty";
+        const title = document.createElement("div");
+        title.className = "history-empty-title";
+        title.textContent = "当前工作区暂无 AGY 对话";
+        const note = document.createElement("div");
+        note.className = "history-empty-note";
+        note.textContent = `其他工作区中共有 ${chats.length} 条 AGY /resume 会话。`;
+        const showAllBtn = document.createElement("button");
+        showAllBtn.type = "button";
+        showAllBtn.className = "history-empty-reset";
+        showAllBtn.textContent = `查看全部 ${chats.length} 条会话`;
+        showAllBtn.addEventListener("click", () => {
+            ui.historyScope = "all";
+            ui.historyIndex = -1;
+            ui.historySignature = "";
+            renderHistory(ctx);
+        });
+        empty.append(title, note, showAllBtn);
+        listEl.append(empty);
+        return;
+    }
+
     const needle = ui.historyQuery.trim().toLowerCase();
     const filtered = needle
-        ? chats.filter((chat) => `${chat.title || ""}\n${chat.preview || ""}`.toLowerCase().includes(needle))
-        : chats;
+        ? scoped.filter((chat) => `${chat.title || ""}\n${chat.preview || ""}\n${chat.cwd || ""}`.toLowerCase().includes(needle))
+        : scoped;
     if (!filtered.length) {
         const empty = document.createElement("div");
         empty.className = "history-empty";
@@ -294,12 +385,16 @@ export function renderHistoryItems(ctx: HistoryContext): void {
 
         for (const chat of groupChats) {
             const isActive = chat.id === ui.state.activeId;
+            const isLoading = chat.id === ui.state.loadingChatId;
             const isConfirming = ui.historyConfirmId === chat.id;
             const row = document.createElement("div");
             row.className = `history-item${isActive ? " active" : ""}${isConfirming ? " deleting" : ""}${flatIndex === ui.historyIndex ? " focused" : ""}`;
             row.dataset.chatId = chat.id;
             row.setAttribute("role", "button");
             row.tabIndex = 0;
+            if (chat.cwd) {
+                row.title = chat.cwd;
+            }
             flatIndex += 1;
 
             const icon = document.createElement("span");
@@ -321,7 +416,12 @@ export function renderHistoryItems(ctx: HistoryContext): void {
                 badge.textContent = "Cursor";
                 top.append(badge);
             }
-            if (isActive) {
+            if (isLoading) {
+                const loadingTag = document.createElement("span");
+                loadingTag.className = "history-tag";
+                loadingTag.textContent = "加载中";
+                top.append(loadingTag);
+            } else if (isActive) {
                 const cur = document.createElement("span");
                 cur.className = "history-tag current";
                 cur.textContent = "当前";
@@ -339,10 +439,12 @@ export function renderHistoryItems(ctx: HistoryContext): void {
             const preview = (chat.preview || "").trim();
             const showPreview = Boolean(preview) && preview !== (chat.title || "").trim();
             const parts: string[] = [];
+            const dirLabel = cwdShortLabel(chat.cwd);
+            if (dirLabel) {
+                parts.push(dirLabel);
+            }
             if (showPreview) {
                 parts.push(preview);
-            } else if (count === 0) {
-                parts.push("空白对话");
             }
             if (count && count > 0) {
                 parts.push(`${count} 条消息`);
@@ -399,4 +501,16 @@ export function renderHistoryItems(ctx: HistoryContext): void {
             listEl.append(row);
         }
     }
+}
+
+function cwdShortLabel(cwd?: string): string {
+    if (!cwd) {
+        return "";
+    }
+    const clean = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    const parts = clean.split("/").filter(Boolean);
+    if (!parts.length) {
+        return clean;
+    }
+    return parts.length >= 2 ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}` : parts[0];
 }

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import * as vscode from "vscode";
 import { AcpConnection, RpcError, isAuthError } from "../acp/connection";
-import { contentText, extractDiffs, flattenOptions, readAntigravityTier, readAuthMethods, readPromptUsage, readStopReason } from "../acp/content";
+import { contentText, flattenOptions, readAntigravityTier, readAuthMethods, readPromptUsage, readStopReason } from "../acp/content";
 import { buildElicitationResponse, parseElicitationRequest } from "../acp/elicitation";
 import { ClientTools } from "../acp/tools";
 import { loadWorkspaceAcpMcpServers } from "../agent/extensions";
@@ -19,10 +19,10 @@ import { ExtensionBridge } from "./extensionHandlers";
 import { openChatLink, openWorkspaceFile, resolveLocalEntryUri, revealWorkspacePath } from "./fileLinks";
 import { CACHED_QUOTA_KEY, loadCachedQuota, saveCachedQuota } from "./quotaCache";
 import { displayLineRange, formatAttachedPrompt } from "./prompt";
-import { blankMessage, ChatStore, sanitizeStaleChatRecord } from "./store";
+import { applyReplayUpdate, applyToolUpdate, finalizeReplay, finalizeThoughts } from "./sessionReplay";
+import { blankMessage, createDraftChat, deleteAgyConversation, isCwdInWorkspace, isSafeSessionId, mergeSessionLists, normalizeSessionCwd, parseAcpSessionList, sanitizeStaleChatRecord, TokenStatsCache } from "./store";
 import { applyContextUsage, applyTurnUsage } from "./tokenStats";
-import { formatToolSummary, inferToolKind, toDisplayPath, toolBody } from "./toolFormat";
-import type { AuthMethodView, ChatRecord, CodeAttachment, CommandView, ConfigOptionView, ElicitationAction, ElicitationView, HostMessage, LinkStatus, McpServerInput, ModeView, PermissionView, QuotaStateView, SkillInput, StoredMessage, TokenUsage, ViewState } from "./types";
+import type { AuthMethodView, ChatMeta, ChatRecord, CodeAttachment, CommandView, ConfigOptionView, ElicitationAction, ElicitationView, HostMessage, LinkStatus, McpServerInput, ModeView, PermissionView, QuotaStateView, SkillInput, StoredMessage, TokenUsage, ViewState } from "./types";
 import { formatTokenCount, formatUsage, renderChatHtml, stopLabel, withBuiltinCommands } from "./viewHtml";
 
 const API_KEY_SECRET = "magy.geminiApiKey";
@@ -30,6 +30,7 @@ const LEGACY_API_KEY_SECRET = "mine-agy.geminiApiKey";
 const PREFERRED_MODE_KEY = "magy.preferredMode";
 const PREFERRED_OPTIONS_KEY = "magy.preferredOptions";
 const AUTH_CONFIRMED_KEY = "magy.authConfirmed";
+const ACTIVE_SESSION_KEY = "magy.activeSessionId";
 const SKIP_PERMISSIONS_MODE_ID = "bypass-permissions";
 const UI_LIMIT = 300;
 const CANCEL_GRACE_MS = 3000;
@@ -41,8 +42,15 @@ interface PendingElicitation {
 
 interface Outgoing {
     chatId: string;
+    chat?: ChatRecord;
     text: string;
     attachments: CodeAttachment[];
+}
+
+interface LoadingSessionState {
+    sessionId: string;
+    chat: ChatRecord;
+    token: string;
 }
 
 export class ChatController implements vscode.Disposable {
@@ -51,9 +59,15 @@ export class ChatController implements vscode.Disposable {
     private settings: AgySettings;
     private connection: AcpConnection | undefined;
     private readonly tools: ClientTools;
+    private readonly tokenCache: TokenStatsCache;
+    private sessions: ChatMeta[] = [];
     private active: ChatRecord | undefined;
+    private streamingChat: ChatRecord | undefined;
     private streamingChatId: string | undefined;
     private activeSessionId: string | undefined;
+    private loadingSession: LoadingSessionState | undefined;
+    private historyLoading = false;
+    private latestSelectToken = "";
     private initialized = false;
     private protocolVersion = 1;
     private status: LinkStatus = "connecting";
@@ -93,19 +107,17 @@ export class ChatController implements vscode.Disposable {
     private connectAbort: AbortController | undefined;
     private sessionChain: Promise<void> = Promise.resolve();
     private deltaTimer: ReturnType<typeof setTimeout> | undefined;
-    private saveTimer: ReturnType<typeof setTimeout> | undefined;
     private cancelTimer: ReturnType<typeof setTimeout> | undefined;
-    private saveChat: ChatRecord | undefined;
     private readonly deletedIds = new Set<string>();
     private readonly pendingDeltas = new Map<string, StoredMessage>();
 
     constructor(
         private readonly context: vscode.ExtensionContext,
         private readonly output: vscode.OutputChannel,
-        private readonly store: ChatStore,
         private readonly runtime: AgyRuntime,
     ) {
         this.settings = readSettings();
+        this.tokenCache = new TokenStatsCache(this.context.globalState);
         this.quota = loadCachedQuota(this.context.globalState);
         this.extensionBridge = new ExtensionBridge(
             () => this.disposed,
@@ -187,9 +199,13 @@ export class ChatController implements vscode.Disposable {
     }
 
     async newChat(): Promise<void> {
-        await this.flushSave();
+        if (this.busy) {
+            void vscode.window.showWarningMessage("当前正在生成，请先停止后再新建对话");
+            return;
+        }
         this.clearPendingDeltas();
-        if (this.active && !this.active.messages.length && !this.active.imported && !this.busy) {
+        this.latestSelectToken = randomUUID();
+        if (this.active && !this.active.messages.length && !this.active.imported) {
             this.active.updatedAt = Date.now();
             if (this.status === "ready") {
                 this.statusText = this.readyLabel();
@@ -198,16 +214,17 @@ export class ChatController implements vscode.Disposable {
             await this.focus();
             return;
         }
-        const chat = this.store.create();
+        const chat = createDraftChat({ cwd: workspaceCwd() });
         this.active = chat;
         this.activeSessionId = undefined;
+        this.rememberActiveSession(undefined);
         if (this.status === "ready") {
             this.statusText = this.readyLabel();
         }
-        await this.store.save(chat);
+        this.sessions = mergeSessionLists(this.sessions, this.active, workspacePaths());
         this.postSnapshot();
         await this.focus();
-        if (this.connection && this.initialized && !this.busy) {
+        if (this.connection && this.initialized) {
             try {
                 await this.bindSession(chat);
             } catch (error) {
@@ -217,6 +234,10 @@ export class ChatController implements vscode.Disposable {
     }
 
     async importCursor(): Promise<void> {
+        if (this.busy) {
+            void vscode.window.showWarningMessage("当前正在生成，请先停止后再引入 Cursor 对话");
+            return;
+        }
         if (!this.view?.visible) {
             await this.focus();
         }
@@ -234,27 +255,30 @@ export class ChatController implements vscode.Disposable {
         const omitted = source.length - visible.length;
         const messages: StoredMessage[] = [
             blankMessage("system", omitted
-                ? `已导入 Cursor 对话「${title}」（已折叠较早的 ${omitted} 条），发送消息时将作为上下文继续对话。`
-                : `已导入 Cursor 对话「${title}」，发送消息时将作为上下文继续对话。`, { imported: true }),
+                ? `已导入 Cursor 对话「${title}」（已折叠较早的 ${omitted} 条），发送消息时将写入新的 AGY 会话并继续对话。`
+                : `已导入 Cursor 对话「${title}」，发送消息时将写入新的 AGY 会话并继续对话。`, { imported: true }),
             ...visible.map((message) => fromTranscript(message)),
         ];
-        await this.flushSave();
         this.clearPendingDeltas();
-        const chat = this.store.create({
+        this.latestSelectToken = randomUUID();
+        const chat = createDraftChat({
             title,
+            cwd: workspaceCwd(),
             imported: true,
+            draft: true,
             needsContext: source.some((message) => message.role === "user" || message.role === "assistant"),
             contextText: buildContinuation(title, source),
             messages,
         });
         this.active = chat;
         this.activeSessionId = undefined;
+        this.rememberActiveSession(undefined);
         if (this.status === "ready") {
             this.statusText = this.readyLabel();
         }
-        await this.store.save(chat);
+        this.sessions = mergeSessionLists(this.sessions, this.active, workspacePaths());
         this.postSnapshot();
-        if (this.connection && this.initialized && !this.busy && this.status !== "auth") {
+        if (this.connection && this.initialized && this.status !== "auth") {
             try {
                 await this.bindSession(chat);
             } catch (error) {
@@ -349,7 +373,9 @@ export class ChatController implements vscode.Disposable {
         await this.context.globalState.update(AUTH_CONFIRMED_KEY, false);
         this.quota = { loading: false, groups: [] };
         await this.context.globalState.update(CACHED_QUOTA_KEY, undefined);
+        this.sessions = [];
         this.activeSessionId = undefined;
+        this.rememberActiveSession(undefined);
         if (this.active) {
             this.active.acpSessionId = undefined;
         }
@@ -362,10 +388,18 @@ export class ChatController implements vscode.Disposable {
     }
 
     async exportChat(chatId?: string): Promise<void> {
-        await this.flushSave();
-        const chat = chatId
-            ? (this.active?.id === chatId ? this.active : await this.store.get(chatId))
-            : this.active;
+        let chat: ChatRecord | undefined;
+        const targetId = chatId?.trim();
+        if (!targetId || targetId === this.active?.id || targetId === this.active?.acpSessionId) {
+            chat = this.active;
+        } else {
+            if (this.busy) {
+                void vscode.window.showWarningMessage("当前正在生成，请先停止后再导出其他对话");
+                return;
+            }
+            const meta = this.sessions.find((item) => item.id === targetId);
+            chat = await this.loadChatForExport(targetId, meta);
+        }
         if (!chat || !chat.messages.length) {
             void vscode.window.showInformationMessage("当前对话暂无可导出的内容");
             return;
@@ -408,6 +442,15 @@ export class ChatController implements vscode.Disposable {
     onWorkspaceFoldersChanged(): void {
         this.cursorBridge.invalidate();
         this.cursorBridge.scheduleWarmup(600);
+        const roots = workspacePaths();
+        this.sessions = this.sessions.map((item) => ({
+            ...item,
+            inWorkspace: isCwdInWorkspace(item.cwd, roots),
+        }));
+        if (this.active) {
+            this.active.inWorkspace = isCwdInWorkspace(this.active.cwd, roots);
+        }
+        this.pushStatus();
         void this.extensionBridge.refresh();
     }
 
@@ -473,10 +516,7 @@ export class ChatController implements vscode.Disposable {
 
     private async rebindActiveAfterRestart(): Promise<void> {
         try {
-            await this.ensureConnection();
-            if (this.active) {
-                await this.bindSession(this.active);
-            }
+            await this.connectAndRestore();
         } catch (error) {
             if (isAbortError(error)) {
                 return;
@@ -558,37 +598,22 @@ export class ChatController implements vscode.Disposable {
             clearTimeout(this.deltaTimer);
             this.deltaTimer = undefined;
         }
-        if (this.saveTimer) {
-            clearTimeout(this.saveTimer);
-            this.saveTimer = undefined;
-        }
         if (this.quotaWarmTimer) {
             clearTimeout(this.quotaWarmTimer);
             this.quotaWarmTimer = undefined;
         }
-        const activeToFlush = new Set<ChatRecord>();
-        const streaming = this.streamingChatId ? this.store.peek(this.streamingChatId) : undefined;
-        if (streaming && !this.deletedIds.has(streaming.id)) {
-            activeToFlush.add(streaming);
+        if (this.streamingChat) {
+            sanitizeStaleChatRecord(this.streamingChat);
         }
-        if (this.active && !this.deletedIds.has(this.active.id)) {
-            activeToFlush.add(this.active);
-        }
-        if (this.saveChat && !this.deletedIds.has(this.saveChat.id)) {
-            activeToFlush.add(this.saveChat);
-        }
-        this.saveChat = undefined;
-        for (const record of activeToFlush) {
-            sanitizeStaleChatRecord(record);
-            try {
-                this.store.saveSync(record);
-            } catch {
-                // Best-effort synchronous flush on host shutdown
-            }
+        if (this.active && this.active !== this.streamingChat) {
+            sanitizeStaleChatRecord(this.active);
         }
         this.busy = false;
         this.awaitingIdle = false;
+        this.streamingChat = undefined;
         this.streamingChatId = undefined;
+        this.loadingSession = undefined;
+        this.historyLoading = false;
         this.pendingPrompt = undefined;
         this.queue.length = 0;
         this.turnToken = randomUUID();
@@ -623,6 +648,9 @@ export class ChatController implements vscode.Disposable {
                     return;
                 case "newChat":
                     await this.newChat();
+                    return;
+                case "refreshHistory":
+                    await this.refreshSessions(true);
                     return;
                 case "selectChat":
                     await this.selectChat(String(record.id ?? ""));
@@ -781,7 +809,7 @@ export class ChatController implements vscode.Disposable {
         this.postSnapshot();
         this.cursorBridge.scheduleWarmup(800);
         try {
-            await this.ensureSession(await this.current());
+            await this.connectAndRestore();
         } catch (error) {
             if (isAbortError(error)) {
                 return;
@@ -821,7 +849,7 @@ export class ChatController implements vscode.Disposable {
         this.statusText = "正在检测系统 Antigravity CLI";
         this.pushStatus();
         try {
-            await this.ensureSession(await this.current());
+            await this.connectAndRestore();
         } catch (error) {
             if (isAbortError(error)) {
                 return;
@@ -836,7 +864,7 @@ export class ChatController implements vscode.Disposable {
         this.statusText = "正在重新连接";
         this.pushStatus();
         try {
-            await this.ensureSession(await this.current());
+            await this.connectAndRestore();
         } catch (error) {
             if (isAbortError(error)) {
                 return;
@@ -990,17 +1018,21 @@ export class ChatController implements vscode.Disposable {
     }
 
     async compactChat(): Promise<void> {
-        if (this.busy) {
+        if (this.busy || this.loadingSession) {
             return;
         }
         const chat = await this.current();
-        await this.runPrompt(chat, { chatId: chat.id, text: "/compact", attachments: [] }, true);
+        await this.runPrompt(chat, { chatId: chat.id, chat, text: "/compact", attachments: [] }, true);
     }
 
     private async send(text: string): Promise<void> {
         const trimmed = text.trim();
         const attachments = this.draft.slice();
         if (!trimmed && !attachments.length) {
+            return;
+        }
+        if (this.loadingSession) {
+            void vscode.window.showInformationMessage("正在加载历史对话，请稍后再试");
             return;
         }
         if (!attachments.length && /^\/(usage|quota)$/i.test(trimmed)) {
@@ -1020,7 +1052,7 @@ export class ChatController implements vscode.Disposable {
         }
         this.draft = [];
         const chat = await this.current();
-        const outgoing: Outgoing = { chatId: chat.id, text: trimmed, attachments };
+        const outgoing: Outgoing = { chatId: chat.id, chat, text: trimmed, attachments };
         if (this.busy) {
             this.queue.push(outgoing);
             this.addMessage(chat, userMessage(outgoing));
@@ -1034,18 +1066,21 @@ export class ChatController implements vscode.Disposable {
 
     private async runPrompt(chat: ChatRecord, outgoing: Outgoing, display: boolean): Promise<void> {
         const promptBody = formatAttachedPrompt(outgoing.text, outgoing.attachments);
+        chat.draft = false;
         if (display) {
             this.addMessage(chat, userMessage(outgoing));
             this.retitle(chat, outgoing);
         }
         this.clearCancelTimer();
         const turnToken = randomUUID();
+        this.streamingChat = chat;
         this.streamingChatId = chat.id;
         this.turnToken = turnToken;
         this.busy = true;
         this.awaitingIdle = false;
         this.status = "running";
         this.statusText = "正在生成";
+        this.sessions = mergeSessionLists(this.sessions, chat, workspacePaths());
         this.pushStatus();
         let consumedContext = false;
         try {
@@ -1053,9 +1088,14 @@ export class ChatController implements vscode.Disposable {
             if (this.turnToken !== turnToken || this.disposed) {
                 return;
             }
+            this.streamingChatId = chat.id;
+            if (chat.acpSessionId) {
+                this.rememberActiveSession(chat.acpSessionId);
+            }
             if (sessionStatus === "auth" || !chat.acpSessionId || !this.connection) {
                 this.pendingPrompt = outgoing;
                 this.busy = false;
+                this.streamingChat = undefined;
                 this.streamingChatId = undefined;
                 this.pushStatus();
                 return;
@@ -1095,6 +1135,7 @@ export class ChatController implements vscode.Disposable {
             }
             this.busy = false;
             this.awaitingIdle = false;
+            this.streamingChat = undefined;
             this.streamingChatId = undefined;
             if (isAuthError(error)) {
                 this.handleAuthFailure();
@@ -1102,19 +1143,20 @@ export class ChatController implements vscode.Disposable {
             }
             this.fail(withNetworkHint(error));
         } finally {
-            this.scheduleSave(chat);
+            this.sessions = mergeSessionLists(this.sessions, chat, workspacePaths());
         }
     }
 
     private finishTurn(stopReason: string): void {
         this.clearCancelTimer();
-        const target = this.streamingChatId ? (this.store.peek(this.streamingChatId) ?? this.active) : this.active;
+        const target = this.streamingChat ?? this.active;
         if (target) {
             this.finalizeActiveMessages(target, stopReason === "cancelled" ? "cancelled" : "completed");
-            this.scheduleSave(target);
+            this.sessions = mergeSessionLists(this.sessions, target, workspacePaths());
         }
         this.busy = false;
         this.awaitingIdle = false;
+        this.streamingChat = undefined;
         this.streamingChatId = undefined;
         const label = stopLabel(stopReason);
         this.status = "ready";
@@ -1131,11 +1173,13 @@ export class ChatController implements vscode.Disposable {
         const next = this.queue.shift();
         if (next) {
             void this.resumeQueued(next);
+            return;
         }
+        void this.refreshSessions(true);
     }
 
     private async resumeQueued(next: Outgoing): Promise<void> {
-        const queued = this.store.peek(next.chatId) ?? await this.store.get(next.chatId);
+        const queued = next.chat ?? (this.active?.id === next.chatId ? this.active : undefined);
         if (queued) {
             await this.runPrompt(queued, next, false);
         }
@@ -1145,7 +1189,7 @@ export class ChatController implements vscode.Disposable {
         this.clearCancelTimer();
         this.clearPendingInteractions();
         this.queue.length = 0;
-        const chat = this.streamingChatId ? (this.store.peek(this.streamingChatId) ?? this.active) : this.active;
+        const chat = this.streamingChat ?? this.active;
         if (!this.busy && !this.awaitingIdle && !this.streamingChatId) {
             return;
         }
@@ -1185,66 +1229,146 @@ export class ChatController implements vscode.Disposable {
         }, CANCEL_GRACE_MS);
     }
 
-    private async selectChat(id: string): Promise<void> {
-        if (this.deletedIds.has(id)) {
+    private selectChat(id: string): Promise<void> {
+        const sessionId = id.trim();
+        if (!sessionId || this.deletedIds.has(sessionId)) {
+            return Promise.resolve();
+        }
+        if (this.busy) {
+            void vscode.window.showWarningMessage("当前正在生成，请先停止后再切换对话");
+            return Promise.resolve();
+        }
+        const token = randomUUID();
+        this.latestSelectToken = token;
+        const run = this.sessionChain.then(() => this.selectChatInner(sessionId, token));
+        this.sessionChain = run.then(() => undefined, () => undefined);
+        return run;
+    }
+
+    private async selectChatInner(sessionId: string, selectToken: string): Promise<void> {
+        if (this.disposed || this.deletedIds.has(sessionId) || this.latestSelectToken !== selectToken) {
             return;
         }
-        const chat = await this.store.get(id);
-        if (!chat) {
-            return;
-        }
-        if (this.streamingChatId !== chat.id) {
-            sanitizeStaleChatRecord(chat);
-        }
-        await this.flushSave();
-        this.clearPendingDeltas();
-        this.active = chat;
-        this.activeSessionId = undefined;
-        if (this.status === "ready") {
+        const existingMeta = this.sessions.find((item) => item.id === sessionId);
+        if (
+            this.active?.acpSessionId === sessionId
+            && this.activeSessionId === sessionId
+            && this.connection
+            && this.initialized
+            && (!existingMeta || existingMeta.updatedAt <= this.active.updatedAt)
+        ) {
+            this.status = "ready";
             this.statusText = this.readyLabel();
-        }
-        this.store.setActive(chat.id);
-        await this.store.rememberActive();
-        this.postSnapshot();
-        if (!this.connection || !this.initialized || this.busy || this.status === "auth") {
+            this.postSnapshot();
             return;
         }
         try {
-            await this.bindSession(chat);
+            await this.ensureConnection();
+            if (this.disposed || this.deletedIds.has(sessionId) || this.latestSelectToken !== selectToken) {
+                return;
+            }
+            const loaded = await this.loadSessionTranscript(sessionId, existingMeta, true);
+            if (!loaded || this.disposed || this.deletedIds.has(sessionId) || this.latestSelectToken !== selectToken) {
+                return;
+            }
+            this.clearPendingDeltas();
+            this.active = loaded.chat;
+            this.activeSessionId = sessionId;
+            this.rememberActiveSession(sessionId);
+            this.applySessionMeta(loaded.meta);
+            const conn = this.requireConnection();
+            await this.applyPreferences(
+                conn,
+                sessionId,
+                () => !this.disposed && !this.deletedIds.has(sessionId) && this.active?.acpSessionId === sessionId,
+            );
+            if (this.disposed || this.latestSelectToken !== selectToken) {
+                return;
+            }
+            this.markAuthenticated();
+            this.status = "ready";
+            this.statusText = this.readyLabel();
+            this.sessions = mergeSessionLists(this.sessions, this.active, workspacePaths());
+            this.postSnapshot();
+            this.scheduleInitialQuotaWarmup();
         } catch (error) {
+            if (isAbortError(error) || this.disposed) {
+                return;
+            }
+            if (isAuthError(error)) {
+                this.handleAuthFailure();
+                return;
+            }
             this.fail(withNetworkHint(error));
         }
     }
 
     private async deleteChat(id: string): Promise<void> {
-        if (this.streamingChatId === id) {
+        const sessionId = id.trim();
+        if (!sessionId) {
             return;
         }
-        this.deletedIds.add(id);
+        if (this.busy && (this.streamingChatId === sessionId || this.streamingChat?.acpSessionId === sessionId)) {
+            void vscode.window.showWarningMessage("当前对话正在生成，请先停止后再删除");
+            return;
+        }
+        if (this.loadingSession?.sessionId === sessionId) {
+            void vscode.window.showWarningMessage("当前对话正在加载，请稍后再试");
+            return;
+        }
+        if (this.active?.id === sessionId && this.active.draft && !this.active.acpSessionId) {
+            await this.newChat();
+            return;
+        }
+        if (!isSafeSessionId(sessionId)) {
+            void vscode.window.showErrorMessage("无法删除该会话：无效的会话编号");
+            return;
+        }
+        let binary = this.runtimeBinary;
+        if (!binary) {
+            try {
+                const info = await this.runtime.ensure({ binaryPath: this.settings.binaryPath });
+                binary = info.binary;
+                this.runtimeBinary = info.binary;
+                this.runtimeInstalled = true;
+                this.runtimeLabel = formatRuntimeLabel(info);
+            } catch (error) {
+                void vscode.window.showErrorMessage(`删除会话失败：${errorMessage(error)}`);
+                return;
+            }
+        }
+        const deletingActive = this.active?.id === sessionId || this.active?.acpSessionId === sessionId;
+        if (this.connection && this.initialized && (this.activeSessionId === sessionId || deletingActive)) {
+            await this.connection.request("session/close", { sessionId }, 5000).catch(() => undefined);
+            if (this.activeSessionId === sessionId) {
+                this.activeSessionId = undefined;
+            }
+        }
+        const apiKey = await this.context.secrets.get(API_KEY_SECRET) || await this.context.secrets.get(LEGACY_API_KEY_SECRET);
+        try {
+            await deleteAgyConversation(binary, sessionId, workspaceCwd(), agentEnv(this.settings, apiKey));
+        } catch (error) {
+            void vscode.window.showErrorMessage(`删除 AGY 会话失败：${errorMessage(error)}`);
+            return;
+        }
+        this.deletedIds.add(sessionId);
+        this.tokenCache.delete(sessionId);
         for (let index = this.queue.length - 1; index >= 0; index -= 1) {
-            if (this.queue[index].chatId === id) {
+            if (this.queue[index].chatId === sessionId || this.queue[index].chat?.acpSessionId === sessionId) {
                 this.queue.splice(index, 1);
             }
         }
-        if (this.saveChat?.id === id) {
-            if (this.saveTimer) {
-                clearTimeout(this.saveTimer);
-                this.saveTimer = undefined;
-            }
-            this.saveChat = undefined;
-        }
-        const deletingActive = this.active?.id === id;
-        if (deletingActive) {
-            this.clearPendingDeltas();
-            this.active = undefined;
-            this.activeSessionId = undefined;
-        }
-        await this.store.remove(id);
+        this.sessions = this.sessions.filter((item) => item.id !== sessionId);
         if (!deletingActive) {
             this.pushStatus();
+            void this.refreshSessions(true);
             return;
         }
-        const next = this.store.list()[0];
+        this.clearPendingDeltas();
+        this.active = undefined;
+        this.activeSessionId = undefined;
+        this.rememberActiveSession(undefined);
+        const next = this.sessions.find((item) => item.inWorkspace !== false) ?? this.sessions[0];
         if (next) {
             await this.selectChat(next.id);
             return;
@@ -1447,13 +1571,178 @@ export class ChatController implements vscode.Disposable {
         this.activeSessionId = undefined;
         this.quota = { loading: false, groups: [] };
         await this.context.globalState.update(CACHED_QUOTA_KEY, undefined);
+        await this.refreshSessions(false);
         await this.bindSession(chat);
         if (this.pendingPrompt && this.status === "ready") {
             const pending = this.pendingPrompt;
             this.pendingPrompt = undefined;
-            const chatForPrompt = this.store.peek(pending.chatId) ?? await this.store.get(pending.chatId);
+            const chatForPrompt = pending.chat ?? (this.active?.id === pending.chatId ? this.active : undefined);
             if (chatForPrompt) {
                 await this.runPrompt(chatForPrompt, pending, false);
+            }
+        }
+    }
+
+    private rememberActiveSession(sessionId?: string): void {
+        void this.context.workspaceState.update(ACTIVE_SESSION_KEY, sessionId || undefined);
+    }
+
+    private async connectAndRestore(): Promise<void> {
+        await this.ensureConnection();
+        if (!this.connection || !this.initialized || this.disposed) {
+            return;
+        }
+        const active = await this.current();
+        try {
+            await this.refreshSessions(false, true);
+        } catch (error) {
+            if (isAuthError(error)) {
+                this.handleAuthFailure();
+                return;
+            }
+            throw error;
+        }
+        if (this.disposed) {
+            return;
+        }
+        const hasLocalDialogue = active.imported || active.messages.length > 0;
+        const savedId = this.context.workspaceState.get<string>(ACTIVE_SESSION_KEY);
+        if (!hasLocalDialogue && savedId && !this.deletedIds.has(savedId) && this.sessions.some((item) => item.id === savedId)) {
+            await this.selectChat(savedId);
+            if (this.active?.acpSessionId === savedId || this.status === "auth" || this.disposed) {
+                return;
+            }
+            this.rememberActiveSession(undefined);
+            this.active = createDraftChat({ cwd: workspaceCwd() });
+        } else if (!hasLocalDialogue && savedId) {
+            this.rememberActiveSession(undefined);
+        }
+        await this.bindSession(this.active ?? active);
+    }
+
+    private async refreshSessions(push = true, rethrowAuth = false): Promise<void> {
+        if (!this.connection || !this.initialized || this.disposed) {
+            return;
+        }
+        const conn = this.connection;
+        this.historyLoading = true;
+        if (push) {
+            this.pushStatus();
+        }
+        try {
+            const collected: ChatMeta[] = [];
+            const roots = workspacePaths();
+            let cursor: string | undefined;
+            for (let page = 0; page < 10; page += 1) {
+                const response = await conn.request("session/list", cursor ? { cursor } : {}, 15000);
+                if (this.disposed || this.connection !== conn) {
+                    return;
+                }
+                const parsed = parseAcpSessionList(response, roots, (id) => this.tokenCache.get(id));
+                for (const item of parsed.sessions) {
+                    if (!this.deletedIds.has(item.id)) {
+                        collected.push(item);
+                    }
+                }
+                if (!parsed.nextCursor || parsed.nextCursor === cursor) {
+                    break;
+                }
+                cursor = parsed.nextCursor;
+            }
+            this.sessions = mergeSessionLists(collected, this.active, roots);
+        } catch (error) {
+            if (rethrowAuth && isAuthError(error)) {
+                throw error;
+            }
+            if (!isAbortError(error)) {
+                this.output.appendLine(`获取 AGY 历史会话失败：${withNetworkHint(error)}`);
+            }
+        } finally {
+            this.historyLoading = false;
+            if (push && !this.disposed) {
+                this.pushStatus();
+            }
+        }
+    }
+
+    private async loadChatForExport(sessionId: string, meta?: ChatMeta): Promise<ChatRecord | undefined> {
+        const task = this.sessionChain.then(async () => {
+            await this.ensureConnection();
+            const result = await this.loadSessionTranscript(sessionId, meta, true);
+            if (!result) {
+                return undefined;
+            }
+            if (this.active?.acpSessionId && this.active.acpSessionId !== sessionId && !this.disposed && this.connection && this.initialized) {
+                this.activeSessionId = undefined;
+                await this.bindSessionInner(this.active, false);
+            }
+            return result.chat;
+        });
+        this.sessionChain = task.then(() => undefined, () => undefined);
+        return task;
+    }
+
+    private async loadSessionTranscript(
+        sessionId: string,
+        meta?: ChatMeta,
+        showLoading = true,
+    ): Promise<{ chat: ChatRecord; meta: unknown } | undefined> {
+        const connection = this.requireConnection();
+        const cwd = normalizeSessionCwd(meta?.cwd) || workspaceCwd();
+        const mcpServers = await loadWorkspaceAcpMcpServers({ workspaceRoots: workspacePaths() }).catch(() => []);
+        const token = randomUUID();
+        const target = createDraftChat({
+            id: sessionId,
+            acpSessionId: sessionId,
+            draft: false,
+            title: meta?.title || "历史对话",
+            cwd,
+            inWorkspace: isCwdInWorkspace(cwd, workspacePaths()),
+            updatedAt: meta?.updatedAt ?? Date.now(),
+            createdAt: meta?.updatedAt ?? Date.now(),
+            tokenStats: this.tokenCache.get(sessionId),
+            messages: [],
+        });
+        this.loadingSession = { sessionId, chat: target, token };
+        const prevStatus = this.status;
+        if (showLoading) {
+            this.historyLoading = true;
+            this.status = "connecting";
+            this.statusText = "正在加载历史对话...";
+            this.pushStatus();
+        }
+        try {
+            const loaded = await connection.request("session/load", {
+                sessionId,
+                cwd,
+                mcpServers,
+            }, 60000);
+            if (this.disposed || this.connection !== connection || this.deletedIds.has(sessionId) || this.loadingSession?.token !== token) {
+                return undefined;
+            }
+            finalizeReplay(target);
+            if (meta?.title && meta.title !== "未命名对话" && meta.title !== "新对话") {
+                target.title = meta.title;
+            }
+            if (target.tokenStats) {
+                this.tokenCache.set(sessionId, target.tokenStats);
+            }
+            return { chat: target, meta: loaded };
+        } finally {
+            if (this.loadingSession?.token === token) {
+                this.loadingSession = undefined;
+                if (showLoading) {
+                    this.historyLoading = false;
+                    if (!this.disposed) {
+                        if (this.status === "connecting") {
+                            this.status = prevStatus === "connecting" ? "ready" : prevStatus;
+                        }
+                        if (this.status === "ready") {
+                            this.statusText = this.readyLabel();
+                        }
+                        this.pushStatus();
+                    }
+                }
             }
         }
     }
@@ -1583,17 +1872,18 @@ export class ChatController implements vscode.Disposable {
     }
 
     private async bindSessionInner(chat: ChatRecord, forPrompt: boolean): Promise<void> {
-        if (this.deletedIds.has(chat.id)) {
+        if (this.deletedIds.has(chat.id) || (chat.acpSessionId && this.deletedIds.has(chat.acpSessionId))) {
             return;
         }
-        if (!forPrompt && this.active?.id !== chat.id) {
+        if (!forPrompt && this.active !== chat) {
             return;
         }
         const connection = this.requireConnection();
-        const cwd = workspaceCwd();
+        const cwd = normalizeSessionCwd(chat.cwd) || workspaceCwd();
         const mcpServers = await loadWorkspaceAcpMcpServers({ workspaceRoots: workspacePaths() }).catch(() => []);
         const isCurrentTarget = (): boolean => !this.deletedIds.has(chat.id)
-            && (this.active?.id === chat.id || this.streamingChatId === chat.id);
+            && (!chat.acpSessionId || !this.deletedIds.has(chat.acpSessionId))
+            && (this.active === chat || this.streamingChat === chat);
         const runWithAuthRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
             try {
                 return await fn();
@@ -1635,7 +1925,7 @@ export class ChatController implements vscode.Disposable {
                     this.handleAuthFailure();
                     return;
                 }
-                if (this.deletedIds.has(chat.id)) {
+                if (this.deletedIds.has(chat.id) || (chat.acpSessionId && this.deletedIds.has(chat.acpSessionId))) {
                     return;
                 }
                 this.output.appendLine(`无法恢复会话，将新建：${error instanceof Error ? error.message : String(error)}`);
@@ -1654,11 +1944,22 @@ export class ChatController implements vscode.Disposable {
             if (!sessionId) {
                 throw new Error("反重力没有返回会话编号");
             }
-            if (this.deletedIds.has(chat.id)) {
+            if (this.deletedIds.has(chat.id) || this.deletedIds.has(sessionId)) {
                 return;
             }
+            if (chat.draft || !chat.acpSessionId) {
+                chat.id = sessionId;
+            }
             chat.acpSessionId = sessionId;
-            this.scheduleSave(chat);
+            chat.cwd = cwd;
+            chat.inWorkspace = isCwdInWorkspace(cwd, workspacePaths());
+            if (this.streamingChat === chat) {
+                this.streamingChatId = chat.id;
+            }
+            if (!chat.draft) {
+                this.rememberActiveSession(sessionId);
+                this.sessions = mergeSessionLists(this.sessions, chat, workspacePaths());
+            }
             if (!isCurrentTarget()) {
                 return;
             }
@@ -1773,6 +2074,10 @@ export class ChatController implements vscode.Disposable {
     private onUpdate(params: unknown): void {
         const envelope = asRecord(params);
         const sessionId = typeof envelope.sessionId === "string" ? envelope.sessionId : undefined;
+        if (this.loadingSession && (!sessionId || sessionId === this.loadingSession.sessionId)) {
+            applyReplayUpdate(this.loadingSession.chat, envelope, workspacePaths());
+            return;
+        }
         const chat = this.targetChat();
         if (!chat) {
             return;
@@ -1832,7 +2137,7 @@ export class ChatController implements vscode.Disposable {
             this.pushStatus();
         } else if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
             chat.title = update.title.trim();
-            this.scheduleSave(chat);
+            this.sessions = mergeSessionLists(this.sessions, chat, workspacePaths());
             this.pushStatus();
         } else if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
             const serverCommands = update.availableCommands.map((item) => {
@@ -1844,7 +2149,7 @@ export class ChatController implements vscode.Disposable {
         } else if (kind === "usage_update") {
             if (typeof update.used === "number" && typeof update.size === "number" && update.size > 0) {
                 this.recordContextUsage(chat, update.used, update.size);
-                if (this.status === "ready" && this.active?.id === chat.id) {
+                if (this.status === "ready" && this.active === chat) {
                     this.statusText = this.readyLabel();
                 }
                 this.pushStatus();
@@ -1932,32 +2237,19 @@ export class ChatController implements vscode.Disposable {
         if (this.active) {
             return this.active;
         }
-        const id = this.store.activeId();
-        if (id) {
-            const existing = await this.store.get(id);
-            if (existing) {
-                this.active = existing;
-                return existing;
-            }
-        }
-        const chat = this.store.create();
+        const chat = createDraftChat({ cwd: workspaceCwd() });
         this.active = chat;
-        await this.store.save(chat);
         return chat;
     }
 
     private targetChat(): ChatRecord | undefined {
-        if (this.streamingChatId) {
-            return this.store.peek(this.streamingChatId) ?? this.active;
-        }
-        return this.active;
+        return this.streamingChat ?? this.active;
     }
 
     private addMessage(chat: ChatRecord, message: StoredMessage): void {
         chat.messages.push(message);
         chat.updatedAt = Date.now();
         this.queueDelta(chat, message);
-        this.scheduleSave(chat);
     }
 
     private appendText(chat: ChatRecord, id: string, role: StoredMessage["role"], text: string, title?: string): void {
@@ -1968,7 +2260,6 @@ export class ChatController implements vscode.Disposable {
         if (last && (last.id === id || last.id.startsWith(`${id}#`))) {
             last.text += text;
             this.queueDelta(chat, last);
-            this.scheduleSave(chat);
             return;
         }
         const nextId = chat.messages.some((item) => item.id === id) ? `${id}#${chat.messages.length}` : id;
@@ -1984,7 +2275,6 @@ export class ChatController implements vscode.Disposable {
             last.text += text;
             last.status = "in_progress";
             this.queueDelta(chat, last);
-            this.scheduleSave(chat);
             return;
         }
         this.finalizeActiveThoughts(chat);
@@ -2000,15 +2290,8 @@ export class ChatController implements vscode.Disposable {
     }
 
     private finalizeActiveThoughts(chat: ChatRecord, status: "completed" | "cancelled" | "failed" = "completed"): void {
-        const now = Date.now();
-        for (const message of chat.messages) {
-            if (message.role === "thought" && (message.status === "in_progress" || message.status === "pending")) {
-                message.status = status;
-                if (!message.finishedAt) {
-                    message.finishedAt = now;
-                }
-                this.queueDelta(chat, message);
-            }
+        for (const message of finalizeThoughts(chat, status)) {
+            this.queueDelta(chat, message);
         }
     }
 
@@ -2026,46 +2309,9 @@ export class ChatController implements vscode.Disposable {
     }
 
     private upsertTool(chat: ChatRecord, update: Record<string, unknown>, fresh: boolean): void {
-        const toolCallId = String(update.toolCallId ?? randomUUID());
-        const id = `tool:${toolCallId}`;
-        const existing = chat.messages.find((item) => item.id === id);
-        const rawTitle = typeof update.title === "string" && update.title.trim() ? update.title.trim() : undefined;
-        const nextStatus = typeof update.status === "string" ? update.status : (existing?.status ?? (fresh ? "in_progress" : undefined));
-        const roots = workspacePaths();
-        const diffs = extractDiffs(update.content);
-        const finalDiffs = diffs.length ? diffs.map((d) => ({ ...d, path: toDisplayPath(d.path, roots) })) : existing?.diffs;
-        const body = toolBody(update, finalDiffs, roots);
-        const mergedText = body.hasBody || fresh ? clip(body.text, 20000) : existing?.text ?? "";
-        const kind = inferToolKind(update, existing?.kind, rawTitle, finalDiffs, mergedText);
-        const formatted = formatToolSummary(
-            kind,
-            rawTitle ?? existing?.title ?? String(update.name ?? "工具"),
-            update.rawInput,
-            finalDiffs,
-            mergedText,
-            roots,
-            existing,
-            body.exitCode,
-        );
-        const now = Date.now();
-        const startedAt = existing?.startedAt ?? now;
-        const finished = nextStatus === "completed" || nextStatus === "failed" || nextStatus === "cancelled";
-        const finishedAt = finished ? (existing?.finishedAt ?? now) : undefined;
-        const message: StoredMessage = {
-            id,
-            role: "tool",
-            kind,
-            title: formatted.title,
-            detail: formatted.detail,
-            filePath: formatted.filePath ?? existing?.filePath,
-            line: formatted.line ?? existing?.line,
-            status: nextStatus,
-            diffs: finalDiffs,
-            startedAt,
-            finishedAt,
-            text: formatted.text,
-        };
-        this.upsertMessage(chat, message);
+        const message = applyToolUpdate(chat, update, fresh, workspacePaths(), false);
+        chat.updatedAt = Date.now();
+        this.queueDelta(chat, message);
     }
 
     private upsertMessage(chat: ChatRecord, message: StoredMessage): void {
@@ -2078,11 +2324,10 @@ export class ChatController implements vscode.Disposable {
             this.queueDelta(chat, message);
         }
         chat.updatedAt = Date.now();
-        this.scheduleSave(chat);
     }
 
     private queueDelta(chat: ChatRecord, message: StoredMessage): void {
-        if (this.active?.id !== chat.id) {
+        if (this.active !== chat) {
             return;
         }
         this.pendingDeltas.set(message.id, message);
@@ -2107,39 +2352,6 @@ export class ChatController implements vscode.Disposable {
         this.pendingDeltas.clear();
     }
 
-    private scheduleSave(chat: ChatRecord): void {
-        if (this.disposed || this.deletedIds.has(chat.id)) {
-            return;
-        }
-        if (this.saveTimer) {
-            clearTimeout(this.saveTimer);
-        }
-        this.saveChat = chat;
-        this.saveTimer = setTimeout(() => {
-            this.saveTimer = undefined;
-            const target = this.saveChat;
-            this.saveChat = undefined;
-            if (target && !this.deletedIds.has(target.id)) {
-                void this.store.save(target);
-            }
-        }, 400);
-    }
-
-    private async flushSave(): Promise<void> {
-        if (this.saveTimer) {
-            clearTimeout(this.saveTimer);
-            this.saveTimer = undefined;
-        }
-        const pending = this.saveChat;
-        this.saveChat = undefined;
-        if (pending && !this.deletedIds.has(pending.id)) {
-            await this.store.save(pending);
-        }
-        if (this.active && this.active.id !== pending?.id && !this.deletedIds.has(this.active.id)) {
-            await this.store.save(this.active);
-        }
-    }
-
     private stopProcess(finalizeStatus: "cancelled" | "failed" = "cancelled"): void {
         this.clearCancelTimer();
         this.connectGeneration += 1;
@@ -2150,18 +2362,20 @@ export class ChatController implements vscode.Disposable {
         this.connection = undefined;
         this.initialized = false;
         this.activeSessionId = undefined;
+        this.loadingSession = undefined;
+        this.historyLoading = false;
         this.clearPendingInteractions();
         this.tools.dispose();
         current?.dispose();
-        const hadActiveTurn = this.busy || this.awaitingIdle || Boolean(this.streamingChatId);
+        const hadActiveTurn = this.busy || this.awaitingIdle || Boolean(this.streamingChatId || this.streamingChat);
         if (hadActiveTurn) {
-            const target = this.streamingChatId ? (this.store.peek(this.streamingChatId) ?? this.active) : this.active;
+            const target = this.streamingChat ?? this.active;
             if (target && !this.disposed) {
                 this.finalizeActiveMessages(target, finalizeStatus);
-                this.scheduleSave(target);
             }
             this.busy = false;
             this.awaitingIdle = false;
+            this.streamingChat = undefined;
             this.streamingChatId = undefined;
             this.pendingPrompt = undefined;
             this.queue.length = 0;
@@ -2239,8 +2453,10 @@ export class ChatController implements vscode.Disposable {
     }
 
     private recordContextUsage(chat: ChatRecord, used: number, size: number): void {
-        applyContextUsage(chat, used, size);
-        this.scheduleSave(chat);
+        const stats = applyContextUsage(chat, used, size);
+        if (chat.acpSessionId) {
+            this.tokenCache.set(chat.acpSessionId, stats);
+        }
     }
 
     private currentModelInfo(): { modelId?: string; modelName?: string } {
@@ -2256,11 +2472,14 @@ export class ChatController implements vscode.Disposable {
     }
 
     private recordTurnUsage(chat: ChatRecord, turnUsage: TokenUsage): void {
-        applyTurnUsage(chat, turnUsage, this.currentModelInfo());
-        if (this.status === "ready" && this.active?.id === chat.id) {
+        const stats = applyTurnUsage(chat, turnUsage, this.currentModelInfo());
+        if (chat.acpSessionId) {
+            this.tokenCache.set(chat.acpSessionId, stats);
+        }
+        this.sessions = mergeSessionLists(this.sessions, chat, workspacePaths());
+        if (this.status === "ready" && this.active === chat) {
             this.statusText = this.readyLabel();
         }
-        this.scheduleSave(chat);
         this.pushStatus();
     }
 
@@ -2439,8 +2658,11 @@ export class ChatController implements vscode.Disposable {
         const cfg = vscode.workspace.getConfiguration("magy");
         const explicitProxy = normalizeProxy(String(cfg.get("proxy", "") ?? ""));
         return {
-            chats: this.store.list(),
-            activeId: chat?.id ?? "",
+            chats: this.sessions,
+            activeId: chat?.acpSessionId || chat?.id || "",
+            activeTitle: chat?.title || "新对话",
+            historyLoading: this.historyLoading,
+            loadingChatId: this.loadingSession?.sessionId,
             messages: chat?.messages ?? [],
             attachments: this.draft,
             status: this.status,
@@ -2520,13 +2742,15 @@ export class ChatController implements vscode.Disposable {
             return;
         }
         this.clearCancelTimer();
-        const target = this.streamingChatId ? (this.store.peek(this.streamingChatId) ?? this.active) : this.active;
+        this.loadingSession = undefined;
+        this.historyLoading = false;
+        const target = this.streamingChat ?? this.active;
         if (target) {
             this.finalizeActiveMessages(target, "failed");
-            this.scheduleSave(target);
         }
         this.busy = false;
         this.awaitingIdle = false;
+        this.streamingChat = undefined;
         this.streamingChatId = undefined;
         this.turnToken = randomUUID();
         this.queue.length = 0;

@@ -1,5 +1,14 @@
 # Change Log
 
+## 0.3.2
+
+- **全面切换至 AGY 原生历史会话（与 CLI `/resume` 打通）**：
+  - 移除 MAGY 私有工作区 `chats/*.json` 对话副本，改为直接通过 ACP `session/list` 与 `session/load` 获取和回放本机 AGY 会话（在命令行 `agy` 发起的对话会直接出现在侧边栏历史中）
+  - 新增独立回放重建模块（[sessionReplay.ts](src/chat/sessionReplay.ts)），完整还原多轮用户消息、思考过程、工具调用参数与输出，且历史卡片不触发实时计时器并保留 `/resume` 标题
+  - 历史面板默认显示「当前工作区」会话并支持一键切换「全部会话」与手动/打开自动刷新；删除历史对话时接入 `session/close` 与 `agy conversations clean --yes` 同步清理 AGY 会话
+  - 新增工作区活动会话记忆（`magy.activeSessionId`）与按 `sessionId` 轻量缓存的 `TokenStatsCache`（不保存对话正文），重开编辑器自动恢复上下文与花费统计
+  - 保留「引入 Cursor 对话」作为草稿续接入口，首条消息发送后自动沉淀为标准 AGY 会话
+
 ## 0.3.1
 
 - **修复关闭编辑器或断开连接后对话一直卡死计时的问题**：

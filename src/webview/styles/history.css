@@ -79,6 +79,45 @@
   color: var(--muted);
 }
 
+.history-refresh-btn.spinning svg {
+  animation: magy-spin 0.8s linear infinite;
+}
+
+.history-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px 2px;
+}
+
+.history-scope-btn {
+  flex: 1;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 22px;
+  text-align: center;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.history-scope-btn:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--ink);
+}
+
+.history-scope-btn.active {
+  border-color: color-mix(in srgb, var(--vscode-button-background) 55%, var(--line));
+  background: color-mix(in srgb, var(--vscode-button-background) 16%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
 .history-search-wrap {
   position: relative;
   display: flex;

@@ -171,6 +171,8 @@ export interface ChatMeta {
     id: string;
     title: string;
     updatedAt: number;
+    cwd?: string;
+    inWorkspace?: boolean;
     imported?: boolean;
     acpSessionId?: string;
     count?: number;
@@ -180,6 +182,7 @@ export interface ChatMeta {
 
 export interface ChatRecord extends ChatMeta {
     createdAt: number;
+    draft?: boolean;
     needsContext: boolean;
     contextText?: string;
     tokenStats?: ChatTokenStats;
@@ -277,6 +280,9 @@ export interface SettingsView {
 export interface ViewState {
     chats: ChatMeta[];
     activeId: string;
+    activeTitle?: string;
+    historyLoading?: boolean;
+    loadingChatId?: string;
     messages: StoredMessage[];
     attachments: CodeAttachment[];
     status: LinkStatus;
@@ -329,6 +335,7 @@ export type WebviewMessage =
     | { type: "removeAttachment"; id: string }
     | { type: "cancel" }
     | { type: "newChat" }
+    | { type: "refreshHistory" }
     | { type: "selectChat"; id: string }
     | { type: "deleteChat"; id: string }
     | { type: "importCursor" }

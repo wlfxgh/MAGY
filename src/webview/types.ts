@@ -124,6 +124,7 @@ export interface UiState {
     openPicker: OpenPickerState | null;
     elicitationId: string;
     historyQuery: string;
+    historyScope: "workspace" | "all";
     historyIndex: number;
     historyConfirmId: string;
     historyConfirmTimer: number;
