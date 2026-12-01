@@ -65,6 +65,7 @@ export function renderChatHtml(webview: vscode.Webview, extensionUri: vscode.Uri
     const nonce = randomUUID().replace(/-/g, "");
     const script = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, "out", "webview", "ui.js"));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, "out", "webview", "ui.css"));
+    const icon = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, "media", "icon.png"));
     const csp = webview.cspSource;
     return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -78,7 +79,7 @@ export function renderChatHtml(webview: vscode.Webview, extensionUri: vscode.Uri
 <body>
 <header class="bar">
   <div class="brand">
-    <span class="mark" aria-hidden="true"></span>
+    <img class="mark" src="${icon}" alt="" width="20" height="20">
     <span class="brand-name">MAGY</span>
   </div>
   <div class="bar-actions">
