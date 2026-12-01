@@ -772,6 +772,19 @@ body:has(#auth:not([hidden])) #messages.stage > #stage-stack > .status[data-stat
   color: var(--ink);
 }
 
+#messages[data-detail="concise"] .msg summary .tool-detail:not(.compact),
+#messages[data-detail="concise"] .msg.thought .tool-preview {
+  display: none;
+}
+
+#messages[data-detail="concise"] .msg.tool {
+  margin: 0;
+}
+
+#messages[data-detail="concise"] .msg.tool summary .tool-line {
+  padding: 2.5px 6px;
+}
+
 .msg summary .tool-line {
   display: flex;
   align-items: center;
@@ -1611,6 +1624,59 @@ a.file-link:hover {
 .msg.user .ref pre,
 .msg.user pre code {
   background: transparent;
+}
+
+.ref-image-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: 100%;
+  margin-bottom: 8px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.ref-image-thumb {
+  display: block;
+  max-width: min(100%, 260px);
+  max-height: 180px;
+  width: auto;
+  height: auto;
+  border-radius: calc(var(--radius-sm) + 1px);
+  object-fit: contain;
+  cursor: pointer;
+}
+
+.ref-image-card.expanded .ref-image-thumb {
+  max-width: 100%;
+  max-height: 480px;
+}
+
+.ref-image-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.ref-image-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ref-image-size {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .msg.user :not(pre) > code {

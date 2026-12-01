@@ -1,6 +1,10 @@
 import * as os from "node:os";
 import * as vscode from "vscode";
+import { DEFAULT_OUTPUT_DETAIL, normalizeOutputDetail } from "./chat/outputDetail";
+import type { OutputDetailLevel } from "./chat/types";
 import { normalizeProxy, resolveProxy } from "./util";
+
+export { DEFAULT_OUTPUT_DETAIL, normalizeOutputDetail };
 
 export const DEFAULT_FONT_SIZE = 14;
 export const MIN_FONT_SIZE = 11;
@@ -23,6 +27,7 @@ export interface AgySettings {
     extraArgs: string[];
     cursorDataDir: string;
     fontSize: number;
+    outputDetail: OutputDetailLevel;
 }
 
 export function readSettings(): AgySettings {
@@ -37,6 +42,7 @@ export function readSettings(): AgySettings {
         extraArgs: readStrings("extraArgs").map((item) => item.trim()).filter(Boolean),
         cursorDataDir: readString("cursorDataDir").trim(),
         fontSize: normalizeFontSize(readConfigured("fontSize", DEFAULT_FONT_SIZE)),
+        outputDetail: normalizeOutputDetail(readConfigured("outputDetail", DEFAULT_OUTPUT_DETAIL)),
     };
 }
 

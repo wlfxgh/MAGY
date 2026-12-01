@@ -1,28 +1,28 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import * as vscode from "vscode";
 import { AcpConnection, RpcError, isAuthError } from "../acp/connection";
-import { contentText, flattenOptions, readAntigravityTier, readAuthMethods, readPromptUsage, readStopReason } from "../acp/content";
+import { contentText, flattenOptions, readAntigravityTier, readAuthMethods, readPromptCapabilities, readPromptUsage, readStopReason } from "../acp/content";
 import { buildElicitationResponse, parseElicitationRequest } from "../acp/elicitation";
 import { ClientTools } from "../acp/tools";
 import { loadWorkspaceAcpMcpServers } from "../agent/extensions";
 import { fetchCreditsQuota, fetchUsageQuota } from "../agent/quota";
 import { AgyRuntime, createAbortError, isAbortError, type RuntimeInfo } from "../agent/runtime";
 import { buildContinuation, titleFrom } from "../cursor/parse";
-import { agentEnv, normalizeFontSize, readSettings, workspaceCwd, workspacePaths, type AgySettings } from "../settings";
+import { agentEnv, normalizeFontSize, normalizeOutputDetail, readSettings, workspaceCwd, workspacePaths, type AgySettings } from "../settings";
 import { asRecord, clip, errorMessage, normalizeProxy, redactProxy, resolveProxy, withNetworkHint } from "../util";
 import { CursorBridge, fromTranscript, toTranscript } from "./cursorBridge";
 import { formatChatAsJson, formatChatAsMarkdown, sanitizeExportFileName } from "./export";
 import { ExtensionBridge } from "./extensionHandlers";
 import { openChatLink, openWorkspaceFile, resolveLocalEntryUri, revealWorkspacePath } from "./fileLinks";
 import { CACHED_QUOTA_KEY, loadCachedQuota, saveCachedQuota } from "./quotaCache";
-import { displayLineRange, formatAttachedPrompt } from "./prompt";
+import { buildPromptContentBlocks, createImageAttachment, displayLineRange, formatAttachedPrompt, imageMimeFromPath, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES } from "./prompt";
 import { applyReplayUpdate, applyToolUpdate, finalizeReplay, finalizeThoughts } from "./sessionReplay";
-import { blankMessage, createDraftChat, deleteAgyConversation, isCwdInWorkspace, isSafeSessionId, mergeSessionLists, normalizeSessionCwd, parseAcpSessionList, sanitizeStaleChatRecord, TokenStatsCache } from "./store";
+import { blankMessage, createDraftChat, deleteAgyConversation, isCwdInWorkspace, isFileLockedError, isSafeSessionId, mergeSessionLists, normalizeSessionCwd, parseAcpSessionList, sanitizeStaleChatRecord, summarizeDeleteError, TokenStatsCache } from "./store";
 import { applyContextUsage, applyTurnUsage } from "./tokenStats";
-import type { AuthMethodView, ChatMeta, ChatRecord, CodeAttachment, CommandView, ConfigOptionView, ElicitationAction, ElicitationView, HostMessage, LinkStatus, McpServerInput, ModeView, PermissionView, QuotaStateView, SkillInput, StoredMessage, TokenUsage, ViewState } from "./types";
+import type { AuthMethodView, ChatMeta, ChatRecord, CodeAttachment, CommandView, ConfigOptionView, ElicitationAction, ElicitationView, HostMessage, ImageAttachmentInput, LinkStatus, McpServerInput, ModeView, PermissionView, QuotaStateView, SkillInput, StoredMessage, TokenUsage, ViewState } from "./types";
 import { formatTokenCount, formatUsage, renderChatHtml, stopLabel, withBuiltinCommands } from "./viewHtml";
 
 const API_KEY_SECRET = "magy.geminiApiKey";
@@ -70,6 +70,7 @@ export class ChatController implements vscode.Disposable {
     private latestSelectToken = "";
     private initialized = false;
     private protocolVersion = 1;
+    private agentSupportsImage = true;
     private status: LinkStatus = "connecting";
     private statusText = "等待连接";
     private hasAuthenticatedInSession = false;
@@ -109,6 +110,8 @@ export class ChatController implements vscode.Disposable {
     private deltaTimer: ReturnType<typeof setTimeout> | undefined;
     private cancelTimer: ReturnType<typeof setTimeout> | undefined;
     private readonly deletedIds = new Set<string>();
+    private readonly deletingIds = new Set<string>();
+    private readonly connectionSessions = new Set<string>();
     private readonly pendingDeltas = new Map<string, StoredMessage>();
 
     constructor(
@@ -581,6 +584,9 @@ export class ChatController implements vscode.Disposable {
             if (patch.fontSize !== undefined) {
                 await this.writeSetting("fontSize", normalizeFontSize(patch.fontSize));
             }
+            if (patch.outputDetail !== undefined) {
+                await this.writeSetting("outputDetail", normalizeOutputDetail(patch.outputDetail));
+            }
         } catch (error) {
             void vscode.window.showErrorMessage(`保存设置失败：${errorMessage(error)}`);
         }
@@ -642,6 +648,12 @@ export class ChatController implements vscode.Disposable {
                 case "removeAttachment":
                     this.draft = this.draft.filter((item) => item.id !== String(record.id ?? ""));
                     this.pushStatus();
+                    return;
+                case "pickImages":
+                    await this.pickImages();
+                    return;
+                case "addImages":
+                    await this.addImages(Array.isArray(record.images) ? record.images : []);
                     return;
                 case "cancel":
                     this.cancel();
@@ -960,22 +972,123 @@ export class ChatController implements vscode.Disposable {
         }
     }
 
+    private async pickImages(): Promise<void> {
+        if (this.initialized && !this.agentSupportsImage) {
+            void vscode.window.showWarningMessage("当前连接的 Antigravity CLI 暂不支持图片输入");
+            return;
+        }
+        const picked = await vscode.window.showOpenDialog({
+            canSelectMany: true,
+            canSelectFolders: false,
+            openLabel: "添加图片",
+            filters: { 图片: ["png", "jpg", "jpeg", "webp", "gif"] },
+        });
+        if (!picked?.length || this.disposed) {
+            return;
+        }
+        const added = await this.attachUris(picked);
+        if (added) {
+            await this.focus();
+            this.pushStatus();
+        }
+    }
+
+    private async addImages(rawItems: readonly unknown[]): Promise<void> {
+        if (this.initialized && !this.agentSupportsImage) {
+            void vscode.window.showWarningMessage("当前连接的 Antigravity CLI 暂不支持图片输入");
+            return;
+        }
+        let added = 0;
+        const errors: string[] = [];
+        for (const item of rawItems) {
+            const record = asRecord(item);
+            const result = this.appendImageDraft({
+                fileName: typeof record.fileName === "string" ? record.fileName : undefined,
+                mimeType: String(record.mimeType ?? ""),
+                data: String(record.data ?? ""),
+                sizeBytes: typeof record.sizeBytes === "number" ? record.sizeBytes : undefined,
+                relativePath: typeof record.relativePath === "string" ? record.relativePath : undefined,
+            });
+            if (result.added) {
+                added += 1;
+            } else if (result.error && !errors.includes(result.error)) {
+                errors.push(result.error);
+            }
+        }
+        if (errors.length) {
+            void vscode.window.showWarningMessage(errors[0]);
+        }
+        if (added) {
+            this.pushStatus();
+        }
+    }
+
+    private appendImageDraft(input: ImageAttachmentInput): { added: boolean; error?: string } {
+        const created = createImageAttachment(input, randomUUID());
+        if (!created.attachment) {
+            return { added: false, error: created.error };
+        }
+        const key = attachmentKey(created.attachment);
+        const already = this.draft.some((item) => attachmentKey(item) === key);
+        const imageCount = this.draft.filter((item) => item.kind === "image").length;
+        if (!already && imageCount >= MAX_IMAGE_ATTACHMENTS) {
+            return { added: false, error: `单条消息最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片` };
+        }
+        this.draft = this.draft.filter((item) => attachmentKey(item) !== key);
+        this.draft.push(created.attachment);
+        return { added: true };
+    }
+
     private async attachUris(uris: readonly vscode.Uri[]): Promise<number> {
         let added = 0;
+        const errors: string[] = [];
         for (const uri of uris) {
             if (uri.scheme !== "file") {
                 continue;
             }
             let isDir = false;
+            let fileSize = 0;
             try {
                 const stat = await fs.stat(uri.fsPath);
                 isDir = stat.isDirectory();
+                fileSize = stat.size;
             } catch {
                 continue;
             }
             const relative = vscode.workspace.asRelativePath(uri, false);
             const relativePath = (relative || uri.fsPath).replace(/\\/g, "/");
             const fileName = path.basename(relativePath) || relativePath;
+            const imageMime = !isDir ? imageMimeFromPath(uri.fsPath) : undefined;
+            if (imageMime && (!this.initialized || this.agentSupportsImage)) {
+                if (fileSize > MAX_IMAGE_BYTES) {
+                    const msg = `图片 ${fileName} 超过 ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))} MB 上限`;
+                    if (!errors.includes(msg)) {
+                        errors.push(msg);
+                    }
+                    continue;
+                }
+                try {
+                    const bytes = await fs.readFile(uri.fsPath);
+                    const res = this.appendImageDraft({
+                        fileName,
+                        mimeType: imageMime,
+                        data: bytes.toString("base64"),
+                        sizeBytes: bytes.length,
+                        relativePath,
+                    });
+                    if (res.added) {
+                        added += 1;
+                    } else if (res.error && !errors.includes(res.error)) {
+                        errors.push(res.error);
+                    }
+                } catch (error) {
+                    const msg = `读取图片 ${fileName} 失败：${errorMessage(error)}`;
+                    if (!errors.includes(msg)) {
+                        errors.push(msg);
+                    }
+                }
+                continue;
+            }
             const attachment: CodeAttachment = {
                 id: randomUUID(),
                 kind: isDir ? "directory" : "file",
@@ -990,6 +1103,9 @@ export class ChatController implements vscode.Disposable {
             this.draft = this.draft.filter((item) => attachmentKey(item) !== key);
             this.draft.push(attachment);
             added += 1;
+        }
+        if (errors.length) {
+            void vscode.window.showWarningMessage(errors[0]);
         }
         return added;
     }
@@ -1031,8 +1147,8 @@ export class ChatController implements vscode.Disposable {
         if (!trimmed && !attachments.length) {
             return;
         }
-        if (this.loadingSession) {
-            void vscode.window.showInformationMessage("正在加载历史对话，请稍后再试");
+        if (this.loadingSession || this.deletingIds.size > 0) {
+            void vscode.window.showInformationMessage(this.deletingIds.size > 0 ? "正在删除历史对话，请稍后再试" : "正在加载历史对话，请稍后再试");
             return;
         }
         if (!attachments.length && /^\/(usage|quota)$/i.test(trimmed)) {
@@ -1100,15 +1216,20 @@ export class ChatController implements vscode.Disposable {
                 this.pushStatus();
                 return;
             }
+            if (outgoing.attachments.some((item) => item.kind === "image") && !this.agentSupportsImage) {
+                throw new Error("当前连接的 Antigravity CLI 暂不支持发送图片");
+            }
             let prompt = promptBody;
             if (chat.needsContext && chat.contextText) {
-                prompt = `${chat.contextText}\n\n# 当前请求\n${promptBody}`;
+                const requestBody = promptBody || (outgoing.attachments.some((item) => item.kind === "image") ? "请查看附带的图片。" : "");
+                prompt = `${chat.contextText}\n\n# 当前请求\n${requestBody}`;
                 chat.needsContext = false;
                 consumedContext = true;
             }
+            const promptBlocks = buildPromptContentBlocks(prompt, outgoing.attachments);
             const result = await this.connection.request("session/prompt", {
                 sessionId: chat.acpSessionId,
-                prompt: [{ type: "text", text: prompt }],
+                prompt: promptBlocks,
             });
             if (this.turnToken !== turnToken || this.disposed) {
                 return;
@@ -1231,7 +1352,7 @@ export class ChatController implements vscode.Disposable {
 
     private selectChat(id: string): Promise<void> {
         const sessionId = id.trim();
-        if (!sessionId || this.deletedIds.has(sessionId)) {
+        if (!sessionId || this.isSessionGone(sessionId)) {
             return Promise.resolve();
         }
         if (this.busy) {
@@ -1246,7 +1367,7 @@ export class ChatController implements vscode.Disposable {
     }
 
     private async selectChatInner(sessionId: string, selectToken: string): Promise<void> {
-        if (this.disposed || this.deletedIds.has(sessionId) || this.latestSelectToken !== selectToken) {
+        if (this.disposed || this.isSessionGone(sessionId) || this.latestSelectToken !== selectToken) {
             return;
         }
         const existingMeta = this.sessions.find((item) => item.id === sessionId);
@@ -1264,11 +1385,11 @@ export class ChatController implements vscode.Disposable {
         }
         try {
             await this.ensureConnection();
-            if (this.disposed || this.deletedIds.has(sessionId) || this.latestSelectToken !== selectToken) {
+            if (this.disposed || this.isSessionGone(sessionId) || this.latestSelectToken !== selectToken) {
                 return;
             }
             const loaded = await this.loadSessionTranscript(sessionId, existingMeta, true);
-            if (!loaded || this.disposed || this.deletedIds.has(sessionId) || this.latestSelectToken !== selectToken) {
+            if (!loaded || this.disposed || this.isSessionGone(sessionId) || this.latestSelectToken !== selectToken) {
                 return;
             }
             this.clearPendingDeltas();
@@ -1280,7 +1401,7 @@ export class ChatController implements vscode.Disposable {
             await this.applyPreferences(
                 conn,
                 sessionId,
-                () => !this.disposed && !this.deletedIds.has(sessionId) && this.active?.acpSessionId === sessionId,
+                () => !this.disposed && !this.isSessionGone(sessionId) && this.active?.acpSessionId === sessionId,
             );
             if (this.disposed || this.latestSelectToken !== selectToken) {
                 return;
@@ -1305,7 +1426,7 @@ export class ChatController implements vscode.Disposable {
 
     private async deleteChat(id: string): Promise<void> {
         const sessionId = id.trim();
-        if (!sessionId) {
+        if (!sessionId || this.deletingIds.has(sessionId)) {
             return;
         }
         if (this.busy && (this.streamingChatId === sessionId || this.streamingChat?.acpSessionId === sessionId)) {
@@ -1324,32 +1445,94 @@ export class ChatController implements vscode.Disposable {
             void vscode.window.showErrorMessage("无法删除该会话：无效的会话编号");
             return;
         }
-        let binary = this.runtimeBinary;
-        if (!binary) {
-            try {
-                const info = await this.runtime.ensure({ binaryPath: this.settings.binaryPath });
-                binary = info.binary;
-                this.runtimeBinary = info.binary;
-                this.runtimeInstalled = true;
-                this.runtimeLabel = formatRuntimeLabel(info);
-            } catch (error) {
-                void vscode.window.showErrorMessage(`删除会话失败：${errorMessage(error)}`);
+        const binary = await this.resolveDeleteBinary();
+        if (!binary || this.disposed) {
+            return;
+        }
+        this.deletingIds.add(sessionId);
+        const run = this.sessionChain.then(() => this.deleteChatLocked(sessionId, binary));
+        this.sessionChain = run.then(() => undefined, () => undefined);
+        try {
+            const outcome = await run;
+            if (!outcome || this.disposed) {
                 return;
             }
+            if (outcome.nextId) {
+                await this.selectChat(outcome.nextId);
+                return;
+            }
+            if (outcome.openNewDraft) {
+                await this.newChat();
+            }
+            if (outcome.reconnect && !this.connection && !this.disposed) {
+                await this.reconnectActiveAfterDelete();
+            }
+        } finally {
+            this.deletingIds.delete(sessionId);
+        }
+    }
+
+    private isSessionGone(sessionId?: string): boolean {
+        return Boolean(sessionId && (this.deletedIds.has(sessionId) || this.deletingIds.has(sessionId)));
+    }
+
+    private trackConnectionSession(connection: AcpConnection, sessionId?: string): void {
+        if (sessionId && this.connection === connection) {
+            this.connectionSessions.add(sessionId);
+        }
+    }
+
+    private async resolveDeleteBinary(): Promise<string | undefined> {
+        if (this.runtimeBinary) {
+            return this.runtimeBinary;
+        }
+        try {
+            const info = await this.runtime.ensure({ binaryPath: this.settings.binaryPath });
+            this.runtimeBinary = info.binary;
+            this.runtimeInstalled = true;
+            this.runtimeLabel = formatRuntimeLabel(info);
+            return info.binary;
+        } catch (error) {
+            void vscode.window.showErrorMessage(`删除会话失败：${errorMessage(error)}`);
+            return undefined;
+        }
+    }
+
+    private async deleteChatLocked(
+        sessionId: string,
+        binary: string,
+    ): Promise<{ nextId?: string; openNewDraft?: boolean; reconnect?: boolean } | undefined> {
+        if (this.disposed || this.deletedIds.has(sessionId)) {
+            return undefined;
+        }
+        if (this.busy && (this.streamingChatId === sessionId || this.streamingChat?.acpSessionId === sessionId)) {
+            void vscode.window.showWarningMessage("当前对话正在生成，请先停止后再删除");
+            return undefined;
+        }
+        if (this.active?.id === sessionId && this.active.draft && !this.active.acpSessionId) {
+            return { openNewDraft: true };
         }
         const deletingActive = this.active?.id === sessionId || this.active?.acpSessionId === sessionId;
-        if (this.connection && this.initialized && (this.activeSessionId === sessionId || deletingActive)) {
+        const wasTouched = this.activeSessionId === sessionId || deletingActive || this.connectionSessions.has(sessionId);
+        if (this.connection && this.initialized && wasTouched) {
             await this.connection.request("session/close", { sessionId }, 5000).catch(() => undefined);
             if (this.activeSessionId === sessionId) {
                 this.activeSessionId = undefined;
             }
+            this.connectionSessions.delete(sessionId);
         }
         const apiKey = await this.context.secrets.get(API_KEY_SECRET) || await this.context.secrets.get(LEGACY_API_KEY_SECRET);
+        const env = agentEnv(this.settings, apiKey);
+        const cwd = workspaceCwd();
+        let stoppedConnection = false;
         try {
-            await deleteAgyConversation(binary, sessionId, workspaceCwd(), agentEnv(this.settings, apiKey));
+            await this.removeConversationWithLockRecovery(binary, sessionId, cwd, env, () => {
+                stoppedConnection = true;
+            });
         } catch (error) {
-            void vscode.window.showErrorMessage(`删除 AGY 会话失败：${errorMessage(error)}`);
-            return;
+            this.output.appendLine(`删除 AGY 会话 ${sessionId} 失败：${errorMessage(error)}`);
+            void vscode.window.showErrorMessage(this.formatDeleteFailure(sessionId, error));
+            return stoppedConnection ? { reconnect: true } : undefined;
         }
         this.deletedIds.add(sessionId);
         this.tokenCache.delete(sessionId);
@@ -1361,19 +1544,108 @@ export class ChatController implements vscode.Disposable {
         this.sessions = this.sessions.filter((item) => item.id !== sessionId);
         if (!deletingActive) {
             this.pushStatus();
+            if (stoppedConnection) {
+                return { reconnect: true };
+            }
             void this.refreshSessions(true);
-            return;
+            return undefined;
         }
         this.clearPendingDeltas();
         this.active = undefined;
         this.activeSessionId = undefined;
         this.rememberActiveSession(undefined);
         const next = this.sessions.find((item) => item.inWorkspace !== false) ?? this.sessions[0];
+        this.pushStatus();
         if (next) {
-            await this.selectChat(next.id);
+            return { nextId: next.id };
+        }
+        return { openNewDraft: true, reconnect: stoppedConnection };
+    }
+
+    private async removeConversationWithLockRecovery(
+        binary: string,
+        sessionId: string,
+        cwd: string,
+        env: NodeJS.ProcessEnv,
+        onStoppingConnection: () => void,
+    ): Promise<void> {
+        try {
+            await deleteAgyConversation(binary, sessionId, cwd, env);
+            return;
+        } catch (error) {
+            // In single-process `agy acp`, `session/close` does not release SQLite handles on Windows.
+            if (!isFileLockedError(error) || this.busy || !this.connection) {
+                throw error;
+            }
+        }
+        this.output.appendLine(`会话 ${sessionId} 文件被占用，正在关闭反重力连接以释放句柄...`);
+        onStoppingConnection();
+        this.historyLoading = true;
+        this.statusText = "正在释放会话文件...";
+        this.pushStatus();
+        await this.stopConnectionAndWait("cancelled");
+        if (!this.disposed) {
+            this.status = "connecting";
+            this.statusText = "正在删除会话并重连";
+            this.pushStatus();
+        }
+        try {
+            try {
+                await deleteAgyConversation(binary, sessionId, cwd, env);
+                return;
+            } catch (retryError) {
+                if (!isFileLockedError(retryError)) {
+                    throw retryError;
+                }
+                // Brief settle for Windows handle release before concluding an external process holds the DB.
+                await new Promise<void>((resolve) => setTimeout(resolve, 250));
+                await deleteAgyConversation(binary, sessionId, cwd, env);
+            }
+        } finally {
+            this.historyLoading = false;
+        }
+    }
+
+    private formatDeleteFailure(sessionId: string, error: unknown): string {
+        if (!isFileLockedError(error)) {
+            return `删除 AGY 会话失败：${summarizeDeleteError(error)}`;
+        }
+        if (this.busy && this.connectionSessions.has(sessionId)) {
+            return "删除 AGY 会话失败：当前正在生成其他对话，无法重启连接释放该会话文件，请先停止生成后重试";
+        }
+        if (this.busy) {
+            return "删除 AGY 会话失败：会话文件正被其他 AGY 进程占用，且当前正在生成无法重连，请停止生成或关闭占用该会话的窗口/终端后重试";
+        }
+        return "删除 AGY 会话失败：会话文件正被其他 AGY 进程占用（可能是另一个编辑器窗口中的 MAGY、运行中的 agy 终端或 Antigravity 客户端），请关闭占用该会话的窗口或终端后重试";
+    }
+
+    private async reconnectActiveAfterDelete(): Promise<void> {
+        const target = this.active;
+        if (!target) {
+            await this.rebindActiveAfterRestart();
             return;
         }
-        await this.newChat();
+        try {
+            await this.ensureConnection();
+            if (this.disposed || !this.connection || !this.initialized) {
+                return;
+            }
+            if (this.active === target && (!target.acpSessionId || this.activeSessionId !== target.acpSessionId || this.status === "auth")) {
+                await this.bindSession(target, false);
+            }
+            if (!this.disposed) {
+                await this.refreshSessions(true);
+            }
+        } catch (error) {
+            if (isAbortError(error) || this.disposed) {
+                return;
+            }
+            if (isAuthError(error)) {
+                this.handleAuthFailure();
+                return;
+            }
+            this.fail(withNetworkHint(error));
+        }
     }
 
     private async setOption(configId: string, value: string): Promise<void> {
@@ -1607,7 +1879,7 @@ export class ChatController implements vscode.Disposable {
         }
         const hasLocalDialogue = active.imported || active.messages.length > 0;
         const savedId = this.context.workspaceState.get<string>(ACTIVE_SESSION_KEY);
-        if (!hasLocalDialogue && savedId && !this.deletedIds.has(savedId) && this.sessions.some((item) => item.id === savedId)) {
+        if (!hasLocalDialogue && savedId && !this.isSessionGone(savedId) && this.sessions.some((item) => item.id === savedId)) {
             await this.selectChat(savedId);
             if (this.active?.acpSessionId === savedId || this.status === "auth" || this.disposed) {
                 return;
@@ -1640,7 +1912,7 @@ export class ChatController implements vscode.Disposable {
                 }
                 const parsed = parseAcpSessionList(response, roots, (id) => this.tokenCache.get(id));
                 for (const item of parsed.sessions) {
-                    if (!this.deletedIds.has(item.id)) {
+                    if (!this.isSessionGone(item.id)) {
                         collected.push(item);
                     }
                 }
@@ -1673,6 +1945,8 @@ export class ChatController implements vscode.Disposable {
                 return undefined;
             }
             if (this.active?.acpSessionId && this.active.acpSessionId !== sessionId && !this.disposed && this.connection && this.initialized) {
+                await this.connection.request("session/close", { sessionId }, 5000).catch(() => undefined);
+                this.connectionSessions.delete(sessionId);
                 this.activeSessionId = undefined;
                 await this.bindSessionInner(this.active, false);
             }
@@ -1712,12 +1986,13 @@ export class ChatController implements vscode.Disposable {
             this.pushStatus();
         }
         try {
+            this.trackConnectionSession(connection, sessionId);
             const loaded = await connection.request("session/load", {
                 sessionId,
                 cwd,
                 mcpServers,
             }, 60000);
-            if (this.disposed || this.connection !== connection || this.deletedIds.has(sessionId) || this.loadingSession?.token !== token) {
+            if (this.disposed || this.connection !== connection || this.isSessionGone(sessionId) || this.loadingSession?.token !== token) {
                 return undefined;
             }
             finalizeReplay(target);
@@ -1821,6 +2096,7 @@ export class ChatController implements vscode.Disposable {
                 onProtocolError: (text) => this.output.appendLine(text),
             });
             this.connection = connection;
+            this.connectionSessions.clear();
             connection.setExitHandler((code) => {
                 if (this.disposed || this.connection !== connection) {
                     return;
@@ -1828,6 +2104,7 @@ export class ChatController implements vscode.Disposable {
                 this.connection = undefined;
                 this.initialized = false;
                 this.activeSessionId = undefined;
+                this.connectionSessions.clear();
                 this.fail(`反重力进程已退出 (${code ?? "未知"})`);
             });
             connection.setNotificationHandler((method, params) => {
@@ -1853,6 +2130,8 @@ export class ChatController implements vscode.Disposable {
             this.initialized = true;
             const record = asRecord(init);
             this.protocolVersion = Number(record.protocolVersion ?? 1);
+            const promptCaps = readPromptCapabilities(record);
+            this.agentSupportsImage = promptCaps.image;
             this.authMethods = googleOnly(readAuthMethods(record.authMethods));
             this.ensureFallbackAuth();
             this.output.appendLine(`已连接 ${this.runtimeLabel}，协议版本 ${this.protocolVersion}`);
@@ -1872,7 +2151,7 @@ export class ChatController implements vscode.Disposable {
     }
 
     private async bindSessionInner(chat: ChatRecord, forPrompt: boolean): Promise<void> {
-        if (this.deletedIds.has(chat.id) || (chat.acpSessionId && this.deletedIds.has(chat.acpSessionId))) {
+        if (this.isSessionGone(chat.id) || this.isSessionGone(chat.acpSessionId)) {
             return;
         }
         if (!forPrompt && this.active !== chat) {
@@ -1881,8 +2160,8 @@ export class ChatController implements vscode.Disposable {
         const connection = this.requireConnection();
         const cwd = normalizeSessionCwd(chat.cwd) || workspaceCwd();
         const mcpServers = await loadWorkspaceAcpMcpServers({ workspaceRoots: workspacePaths() }).catch(() => []);
-        const isCurrentTarget = (): boolean => !this.deletedIds.has(chat.id)
-            && (!chat.acpSessionId || !this.deletedIds.has(chat.acpSessionId))
+        const isCurrentTarget = (): boolean => !this.isSessionGone(chat.id)
+            && !this.isSessionGone(chat.acpSessionId)
             && (this.active === chat || this.streamingChat === chat);
         const runWithAuthRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
             try {
@@ -1900,6 +2179,7 @@ export class ChatController implements vscode.Disposable {
         };
         if (chat.acpSessionId) {
             try {
+                this.trackConnectionSession(connection, chat.acpSessionId);
                 const resumed = await runWithAuthRetry(() => connection.request("session/resume", {
                     sessionId: chat.acpSessionId,
                     cwd,
@@ -1925,7 +2205,7 @@ export class ChatController implements vscode.Disposable {
                     this.handleAuthFailure();
                     return;
                 }
-                if (this.deletedIds.has(chat.id) || (chat.acpSessionId && this.deletedIds.has(chat.acpSessionId))) {
+                if (this.isSessionGone(chat.id) || this.isSessionGone(chat.acpSessionId)) {
                     return;
                 }
                 this.output.appendLine(`无法恢复会话，将新建：${error instanceof Error ? error.message : String(error)}`);
@@ -1944,7 +2224,8 @@ export class ChatController implements vscode.Disposable {
             if (!sessionId) {
                 throw new Error("反重力没有返回会话编号");
             }
-            if (this.deletedIds.has(chat.id) || this.deletedIds.has(sessionId)) {
+            this.trackConnectionSession(connection, sessionId);
+            if (this.isSessionGone(chat.id) || this.isSessionGone(sessionId)) {
                 return;
             }
             if (chat.draft || !chat.acpSessionId) {
@@ -2353,6 +2634,14 @@ export class ChatController implements vscode.Disposable {
     }
 
     private stopProcess(finalizeStatus: "cancelled" | "failed" = "cancelled"): void {
+        this.detachConnection(finalizeStatus)?.dispose();
+    }
+
+    private async stopConnectionAndWait(finalizeStatus: "cancelled" | "failed" = "cancelled"): Promise<void> {
+        await this.detachConnection(finalizeStatus)?.disposeAndWait();
+    }
+
+    private detachConnection(finalizeStatus: "cancelled" | "failed" = "cancelled"): AcpConnection | undefined {
         this.clearCancelTimer();
         this.connectGeneration += 1;
         this.connectAbort?.abort();
@@ -2362,11 +2651,11 @@ export class ChatController implements vscode.Disposable {
         this.connection = undefined;
         this.initialized = false;
         this.activeSessionId = undefined;
+        this.connectionSessions.clear();
         this.loadingSession = undefined;
         this.historyLoading = false;
         this.clearPendingInteractions();
         this.tools.dispose();
-        current?.dispose();
         const hadActiveTurn = this.busy || this.awaitingIdle || Boolean(this.streamingChatId || this.streamingChat);
         if (hadActiveTurn) {
             const target = this.streamingChat ?? this.active;
@@ -2381,6 +2670,7 @@ export class ChatController implements vscode.Disposable {
             this.queue.length = 0;
             this.turnToken = randomUUID();
         }
+        return current;
     }
 
     private clearCancelTimer(): void {
@@ -2639,7 +2929,9 @@ export class ChatController implements vscode.Disposable {
         if (chat.imported || (chat.title !== "新对话" && chat.title !== "未命名对话")) {
             return;
         }
-        chat.title = titleFrom(outgoing.text || outgoing.attachments[0]?.fileName || "选中内容");
+        const first = outgoing.attachments[0];
+        const fallback = first?.fileName || (first?.kind === "image" ? "图片对话" : "选中内容");
+        chat.title = titleFrom(outgoing.text || fallback);
     }
 
     private viewState(): ViewState {
@@ -2684,6 +2976,7 @@ export class ChatController implements vscode.Disposable {
             tokenStats: chat?.tokenStats,
             quota: this.quota,
             extensions: this.extensionBridge.currentState(),
+            imageSupported: this.initialized ? this.agentSupportsImage : true,
             settings: {
                 proxy: explicitProxy,
                 effectiveProxy: this.network().proxy,
@@ -2693,6 +2986,7 @@ export class ChatController implements vscode.Disposable {
                 binaryPath: this.settings.binaryPath,
                 cursorDataDir: this.settings.cursorDataDir,
                 fontSize: this.settings.fontSize,
+                outputDetail: this.settings.outputDetail,
             },
         };
     }
@@ -2806,5 +3100,9 @@ function userMessage(outgoing: Outgoing): StoredMessage {
 }
 
 function attachmentKey(attachment: CodeAttachment): string {
+    if (attachment.kind === "image" && attachment.imageData) {
+        const digest = createHash("sha256").update(attachment.imageData).digest("hex");
+        return `image:${attachment.mimeType ?? ""}:${digest}`;
+    }
     return `${attachment.kind ?? "selection"}:${attachment.relativePath}:${attachment.startLine}:${attachment.endLine}:${attachment.text}`;
 }

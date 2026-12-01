@@ -1,6 +1,6 @@
 export type MessageRole = "user" | "assistant" | "thought" | "tool" | "system";
 
-export type AttachmentKind = "selection" | "file" | "directory";
+export type AttachmentKind = "selection" | "file" | "directory" | "image";
 
 export interface CodeAttachment {
     id: string;
@@ -11,6 +11,17 @@ export interface CodeAttachment {
     startLine: number;
     endLine: number;
     text: string;
+    mimeType?: string;
+    imageData?: string;
+    sizeBytes?: number;
+}
+
+export interface ImageAttachmentInput {
+    fileName?: string;
+    mimeType: string;
+    data: string;
+    sizeBytes?: number;
+    relativePath?: string;
 }
 
 export interface ToolDiff {
@@ -266,6 +277,8 @@ export interface CommandView {
 
 export type LinkStatus = "setup" | "disconnected" | "connecting" | "ready" | "running" | "auth" | "error";
 
+export type OutputDetailLevel = "concise" | "standard" | "detailed" | "verbose";
+
 export interface SettingsView {
     proxy: string;
     effectiveProxy: string;
@@ -275,6 +288,7 @@ export interface SettingsView {
     binaryPath: string;
     cursorDataDir: string;
     fontSize: number;
+    outputDetail: OutputDetailLevel;
 }
 
 export interface ViewState {
@@ -305,6 +319,7 @@ export interface ViewState {
     tokenStats?: ChatTokenStats;
     quota: QuotaStateView;
     extensions?: ExtensionsStateView;
+    imageSupported?: boolean;
 }
 
 export interface SettingsPatch {
@@ -315,6 +330,7 @@ export interface SettingsPatch {
     binaryPath?: string;
     cursorDataDir?: string;
     fontSize?: number;
+    outputDetail?: OutputDetailLevel;
 }
 
 export type HostMessage =
@@ -333,6 +349,8 @@ export type WebviewMessage =
     | { type: "send"; text: string }
     | { type: "compactChat" }
     | { type: "removeAttachment"; id: string }
+    | { type: "pickImages" }
+    | { type: "addImages"; images: ImageAttachmentInput[] }
     | { type: "cancel" }
     | { type: "newChat" }
     | { type: "refreshHistory" }

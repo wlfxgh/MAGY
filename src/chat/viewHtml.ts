@@ -70,7 +70,7 @@ export function renderChatHtml(webview: vscode.Webview, extensionUri: vscode.Uri
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${csp}; script-src 'nonce-${nonce}' ${csp};">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: ${csp}; style-src ${csp}; script-src 'nonce-${nonce}' ${csp};">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="${style}?v=${Date.now()}">
 <title>MAGY</title>
@@ -109,7 +109,10 @@ export function renderChatHtml(webview: vscode.Webview, extensionUri: vscode.Uri
     <textarea id="input" rows="2" placeholder="输入任务，Enter 发送"></textarea>
     <div class="composer-bar">
       <div id="selectors"></div>
-      <button id="send" type="button">发送</button>
+      <div class="composer-actions">
+        <button id="attach-image" class="composer-tool" type="button" title="添加图片（也支持粘贴或拖拽图片）" aria-label="添加图片"><svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><rect x="6" y="8" width="36" height="32" rx="4" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><circle cx="17" cy="18.5" r="3" fill="currentColor"/><path d="M9 35L19 25L27 32L32 27L39 34" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button id="send" type="button">发送</button>
+      </div>
     </div>
   </div>
   <div id="status-row" class="status-row">

@@ -11,7 +11,7 @@ MAGY 是一个 VS Code / Cursor 侧边栏扩展，通过 ACP（`agy acp`）集�
 - `src/acp/`：
   - `connection.ts`：启动系统 `agy acp` 子进程并处理 JSON-RPC 请求/通知。
   - `framer.ts`：NDJSON / Content-Length 帧编解码。
-  - `content.ts`：提取消息文本、Diff、模型/模式选项与 Turn Token 用量。
+  - `content.ts`：提取消息文本、内联图片、Diff、模型/模式选项、能力标志与 Turn Token 用量。
   - `elicitation.ts`：解析与构造 `elicitation/create` 表单响应。
   - `tools.ts`：托管 ACP `fs/*` 与 `terminal/*` 客户端工具（默认单次读文件上限 600–800 行 / 48K 字符，终端输出默认 48KB）。
 - `src/agent/`:
@@ -22,7 +22,8 @@ MAGY 是一个 VS Code / Cursor 侧边栏扩展，通过 ACP（`agy acp`）集�
   - `controller.ts`：主协调器（ACP 会话生命周期、流式消息更新、权限与表单排队、消息转发）。
   - `store.ts`：AGY ACP 会话列表解析、工作区路径匹配、`TokenStatsCache` 轻量缓存及 `agy conversations clean` 删除封装。
   - `sessionReplay.ts`：ACP `session/load` 历史回放与工具更新规范化重建。
-  - `prompt.ts`：格式化代码选区/文件/目录附件到 Prompt。
+  - `prompt.ts`：格式化代码选区/文件/目录附件到 Prompt，校验与封装多模态图片 `image` 内容块。
+  - `outputDetail.ts`：规范化输出详细程度档位（`concise / standard / detailed / verbose`）及卡片可见性/默认折叠策略。
   - `pricing.ts`：计算缓存命中率、模型 API 参考花费与缓存节省额度。
   - `tokenStats.ts`：维护对话上下文占用与累计 Token/花费统计。
   - `toolFormat.ts`：格式化工具卡片标题、路径、Diff 统计与命令输出解析。

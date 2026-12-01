@@ -1,3 +1,4 @@
+import { normalizeOutputDetail, resolveDetailsDefaultOpen, shouldHideMessageForDetail } from "../chat/outputDetail";
 import { inferToolFileTarget, normalizeToolMeta, renderDiffs, unwrapJsonOutput } from "./diff";
 import { initDragAndDrop } from "./dnd";
 import { renderElicitation, type ElicitationContext } from "./elicitation";
@@ -16,7 +17,7 @@ import type {
     StoredMessage,
     UiState,
 } from "./types";
-import { cssEscape, durationLabel, emptyState, formatElapsed, lineLabel, proxyDisplay, statusLabel } from "./utils";
+import { cssEscape, durationLabel, emptyState, formatByteSize, formatElapsed, lineLabel, proxyDisplay, readImageFilesToInputs, statusLabel } from "./utils";
 
 const vscode = acquireVsCodeApi();
 
@@ -35,6 +36,7 @@ const slashEl = document.getElementById("slash") as HTMLElement;
 const chipsEl = document.getElementById("chips") as HTMLElement;
 const composerEl = document.querySelector<HTMLElement>(".composer");
 const inputEl = document.getElementById("input") as HTMLTextAreaElement;
+const attachImageButton = document.getElementById("attach-image") as HTMLButtonElement | null;
 const sendEl = document.getElementById("send") as HTMLButtonElement;
 const statusRowEl = document.getElementById("status-row");
 const statusEl = document.getElementById("statusline") as HTMLButtonElement;
@@ -116,6 +118,10 @@ const settingsCtx: SettingsContext = {
     setSettingsOpen,
     openExtensions: (tab) => setExtensionsOpen(true, tab),
     resizeInput,
+    onOutputDetailChange: () => {
+        ui.userToggled.clear();
+        renderMessages(false);
+    },
 };
 
 const usageCtx: UsageContext = {
@@ -307,6 +313,14 @@ if (settingsButton) {
     });
 }
 
+attachImageButton?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (composerEl?.classList.contains("locked")) {
+        return;
+    }
+    vscode.postMessage({ type: "pickImages" });
+});
+
 sendEl.addEventListener("click", onSendButton);
 statusEl.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -447,6 +461,41 @@ inputEl.addEventListener("input", () => {
     syncSend();
 });
 
+inputEl.addEventListener("paste", (event) => {
+    if (composerEl?.classList.contains("locked")) {
+        return;
+    }
+    const cd = event.clipboardData;
+    if (!cd) {
+        return;
+    }
+    const imageFiles: File[] = [];
+    for (const item of Array.from(cd.items || [])) {
+        if (item.kind === "file" && String(item.type || "").startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) {
+                imageFiles.push(file);
+            }
+        }
+    }
+    if (!imageFiles.length) {
+        for (const file of Array.from(cd.files || [])) {
+            if (String(file.type || "").startsWith("image/")) {
+                imageFiles.push(file);
+            }
+        }
+    }
+    if (!imageFiles.length) {
+        return;
+    }
+    event.preventDefault();
+    void readImageFilesToInputs(imageFiles).then((images) => {
+        if (images.length) {
+            vscode.postMessage({ type: "addImages", images });
+        }
+    });
+});
+
 if (composerEl) {
     composerEl.addEventListener("mousedown", (event) => {
         if (ui.historyOpen) {
@@ -541,8 +590,13 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
     } else if (message.type === "status") {
         const messages = ui.state.messages;
         const keepTranscript = messages.length > 0;
+        const prevDetail = currentOutputDetail();
         ui.state = Object.assign(emptyState(), message.state, { messages });
+        const nextDetail = currentOutputDetail();
         if (!keepTranscript) {
+            renderMessages(false);
+        } else if (nextDetail !== prevDetail) {
+            ui.userToggled.clear();
             renderMessages(false);
         }
         renderChrome();
@@ -593,6 +647,10 @@ function sendComposer(): void {
     vscode.postMessage({ type: "send", text });
 }
 
+function currentOutputDetail() {
+    return normalizeOutputDetail(ui.state.settings?.outputDetail);
+}
+
 function upsertMessage(message: StoredMessage): void {
     if (!message || !message.id) {
         return;
@@ -606,6 +664,19 @@ function upsertMessage(message: StoredMessage): void {
     }
     const stick = nearBottom();
     const existing = messagesEl.querySelector<HTMLElement>(`[data-id="${cssEscape(message.id)}"]`);
+    if (shouldHideMessageForDetail(message, currentOutputDetail())) {
+        if (existing) {
+            existing.remove();
+        }
+        placeAuth();
+        syncConnectWait();
+        syncLivePulse();
+        if (stick) {
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+        }
+        syncScrollBottom();
+        return;
+    }
     if (existing instanceof HTMLDetailsElement && (message.role === "tool" || message.role === "thought")) {
         updateDetailsNode(existing, message, true);
     } else if (existing && message.role === "assistant" && existing.classList.contains("assistant")) {
@@ -655,6 +726,8 @@ function upsertMessage(message: StoredMessage): void {
 
 function renderMessages(scroll: boolean): void {
     captureProxyDraft();
+    const detail = currentOutputDetail();
+    messagesEl.dataset.detail = detail;
     const previousTop = messagesEl.scrollTop;
     const stick = scroll || nearBottom();
     const footer = document.querySelector("footer");
@@ -689,6 +762,9 @@ function renderMessages(scroll: boolean): void {
     if (!emptyThread) {
         let prev: StoredMessage | null = null;
         for (const message of ui.state.messages) {
+            if (shouldHideMessageForDetail(message, detail)) {
+                continue;
+            }
             messagesEl.append(renderMessage(message, prev));
             prev = message;
         }
@@ -785,7 +861,7 @@ function syncEmptyHint(): void {
         return;
     }
     inputEl.placeholder = show
-        ? "在编辑器里选中代码，加入这条对话。"
+        ? "在编辑器里选中代码，或粘贴/拖拽图片加入对话。"
         : "输入任务，Enter 发送";
 }
 
@@ -862,20 +938,34 @@ function centerStage(): void {
 
 window.addEventListener("resize", centerStage);
 
-function computeDetailsOpen(message: StoredMessage, normalizedStatus: string, isUpdate: boolean): boolean {
+function computeDetailsOpen(
+    message: StoredMessage,
+    normKind: string,
+    normalizedStatus: string,
+    isUpdate: boolean,
+    hasBody: boolean,
+): boolean {
     const isActive = normalizedStatus === "in_progress" || normalizedStatus === "pending";
     const prevStatus = ui.msgStatus.get(message.id) || "";
     const wasActive = prevStatus === "in_progress" || prevStatus === "pending";
     ui.msgStatus.set(message.id, normalizedStatus);
+    const defaultOpen = resolveDetailsDefaultOpen({
+        detail: currentOutputDetail(),
+        role: message.role,
+        kind: normKind,
+        status: normalizedStatus,
+        hasDiffs: Array.isArray(message.diffs) && message.diffs.length > 0,
+        hasBody,
+    });
     if (isUpdate && wasActive && !isActive) {
         ui.userToggled.delete(message.id);
-        return normalizedStatus === "failed";
+        return defaultOpen;
     }
     const saved = ui.userToggled.get(message.id);
     if (saved && saved.status === normalizedStatus) {
         return saved.open;
     }
-    return isActive;
+    return defaultOpen;
 }
 
 function postRevealPath(filePath: string): void {
@@ -1192,7 +1282,7 @@ function updateDetailsNode(node: HTMLDetailsElement, message: StoredMessage, isU
     if (!summary.parentElement) {
         node.append(summary, body);
     }
-    node.open = computeDetailsOpen(message, norm.status, isUpdate);
+    node.open = computeDetailsOpen(message, norm.kind, norm.status, isUpdate, body.childNodes.length > 0);
     if (wasAtBottom) {
         body.scrollTop = body.scrollHeight;
     } else {
@@ -1268,6 +1358,47 @@ function syncScrollBottom(): void {
 function renderAttachment(attachment: CodeAttachment): HTMLElement {
     const kind = attachment.kind || (attachment.text ? "selection" : "file");
     const targetPath = attachment.relativePath || attachment.fileName || "";
+    if (kind === "image" && attachment.mimeType && attachment.imageData) {
+        const card = document.createElement("div");
+        card.className = "ref ref-image-card";
+        const img = document.createElement("img");
+        img.className = "ref-image-thumb";
+        img.alt = attachment.fileName || "图片";
+        img.src = `data:${attachment.mimeType};base64,${attachment.imageData}`;
+        img.title = attachment.relativePath ? `打开 ${attachment.relativePath}` : "点击放大/缩小预览";
+        img.addEventListener("click", () => {
+            if (attachment.relativePath) {
+                postOpenFile(attachment.relativePath);
+            } else {
+                card.classList.toggle("expanded");
+            }
+        });
+        const meta = document.createElement("div");
+        meta.className = "ref-image-meta";
+        const nameWrap = attachment.relativePath ? document.createElement("button") : document.createElement("span");
+        nameWrap.className = attachment.relativePath ? "ref-image-name tool-file-link" : "ref-image-name";
+        const icon = document.createElement("span");
+        icon.className = "ref-icon";
+        icon.innerHTML = attachmentIconSvg("image");
+        const label = document.createElement("span");
+        label.textContent = attachment.fileName || attachment.relativePath || "图片";
+        nameWrap.append(icon, label);
+        if (nameWrap instanceof HTMLButtonElement && attachment.relativePath) {
+            nameWrap.type = "button";
+            nameWrap.title = `打开 ${attachment.relativePath}`;
+            nameWrap.addEventListener("click", () => postOpenFile(attachment.relativePath));
+        }
+        meta.append(nameWrap);
+        const sizeLabel = formatByteSize(attachment.sizeBytes);
+        if (sizeLabel) {
+            const sizeEl = document.createElement("span");
+            sizeEl.className = "ref-image-size";
+            sizeEl.textContent = sizeLabel;
+            meta.append(sizeEl);
+        }
+        card.append(img, meta);
+        return card;
+    }
     if (!attachment.text) {
         const pill = document.createElement("div");
         pill.className = "ref ref-path-pill";
@@ -1322,9 +1453,17 @@ function renderAttachment(attachment: CodeAttachment): HTMLElement {
 
 function renderChrome(): void {
     applyTypography(ui);
+    messagesEl.dataset.detail = currentOutputDetail();
     const busy = Boolean(ui.state.busy);
     sendEl.textContent = busy ? "停止" : "发送";
     sendEl.classList.toggle("stop", busy);
+    if (attachImageButton) {
+        const supported = ui.state.imageSupported !== false;
+        attachImageButton.disabled = !supported;
+        attachImageButton.title = supported
+            ? "添加图片（也支持粘贴或拖拽图片）"
+            : "当前连接的 Antigravity CLI 暂不支持图片输入";
+    }
     const fullStatus = statusText();
     const caption = statusCaption(fullStatus);
     statusEl.textContent = caption;
@@ -1386,7 +1525,7 @@ function renderBarTitle(): void {
 
 function renderChips(): void {
     const attachments = ui.state.attachments || [];
-    const signature = JSON.stringify(attachments.map((item) => [item.id, item.kind, item.relativePath, item.startLine, item.endLine]));
+    const signature = JSON.stringify(attachments.map((item) => [item.id, item.kind, item.relativePath, item.startLine, item.endLine, item.sizeBytes, Boolean(item.imageData)]));
     chipsEl.hidden = attachments.length === 0;
     if (signature === ui.chipSignature) {
         return;
@@ -1396,14 +1535,23 @@ function renderChips(): void {
     for (const attachment of attachments) {
         const kind = attachment.kind || (attachment.text ? "selection" : "file");
         const chip = document.createElement("span");
-        chip.className = "chip";
-        chip.title = attachment.relativePath || "";
-        const icon = document.createElement("span");
-        icon.className = "chip-icon";
-        icon.innerHTML = attachmentIconSvg(kind);
+        chip.className = kind === "image" ? "chip chip-image" : "chip";
+        chip.title = attachment.relativePath || attachment.fileName || "";
+        if (kind === "image" && attachment.mimeType && attachment.imageData) {
+            const thumb = document.createElement("img");
+            thumb.className = "chip-thumb";
+            thumb.src = `data:${attachment.mimeType};base64,${attachment.imageData}`;
+            thumb.alt = "";
+            chip.append(thumb);
+        } else {
+            const icon = document.createElement("span");
+            icon.className = "chip-icon";
+            icon.innerHTML = attachmentIconSvg(kind);
+            chip.append(icon);
+        }
         const pathEl = attachment.relativePath ? document.createElement("button") : document.createElement("span");
         pathEl.className = attachment.relativePath ? "chip-path tool-file-link" : "chip-path";
-        pathEl.textContent = attachment.fileName || attachment.relativePath || "选区";
+        pathEl.textContent = attachment.fileName || attachment.relativePath || (kind === "image" ? "图片" : "选区");
         if (pathEl instanceof HTMLButtonElement && attachment.relativePath) {
             pathEl.type = "button";
             pathEl.title = kind === "directory"
@@ -1420,13 +1568,17 @@ function renderChips(): void {
         }
         const range = document.createElement("span");
         range.className = "chip-range";
-        range.textContent = kind === "directory" ? "目录" : lineLabel(attachment.startLine, attachment.endLine);
+        range.textContent = kind === "directory"
+            ? "目录"
+            : kind === "image"
+                ? formatByteSize(attachment.sizeBytes)
+                : lineLabel(attachment.startLine, attachment.endLine);
         const remove = document.createElement("button");
         remove.type = "button";
         remove.textContent = "×";
-        remove.setAttribute("aria-label", "移除路径");
+        remove.setAttribute("aria-label", kind === "image" ? "移除图片" : "移除路径");
         remove.addEventListener("click", () => vscode.postMessage({ type: "removeAttachment", id: attachment.id }));
-        chip.append(icon, pathEl, range, remove);
+        chip.append(pathEl, range, remove);
         chipsEl.append(chip);
     }
 }

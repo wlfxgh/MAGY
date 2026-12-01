@@ -1,4 +1,4 @@
-import type { StoredMessage, ViewState } from "./types";
+import type { ImageAttachmentInput, StoredMessage, ViewState } from "./types";
 
 export const DEFAULT_FONT_SIZE = 14;
 export const MIN_FONT_SIZE = 11;
@@ -191,4 +191,89 @@ export function emptyState(): ViewState {
         commands: [],
         quota: { loading: false, groups: [] },
     };
+}
+
+const DIRECT_WEB_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
+
+export function formatByteSize(bytes?: number): string {
+    if (!Number.isFinite(bytes) || !bytes || bytes <= 0) {
+        return "";
+    }
+    if (bytes < 1024) {
+        return `${Math.round(bytes)} B`;
+    }
+    if (bytes < 1024 * 1024) {
+        return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+}
+
+function readBlobAsDataUrl(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.onerror = () => reject(reader.error || new Error("read failed"));
+        reader.readAsDataURL(blob);
+    });
+}
+
+async function transcodeImageToPngDataUrl(file: File): Promise<string> {
+    if (typeof createImageBitmap !== "function") {
+        return "";
+    }
+    const bitmap = await createImageBitmap(file);
+    try {
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+            return "";
+        }
+        ctx.drawImage(bitmap, 0, 0);
+        return canvas.toDataURL("image/png");
+    } finally {
+        bitmap.close();
+    }
+}
+
+export async function readImageFilesToInputs(files: Iterable<File>): Promise<ImageAttachmentInput[]> {
+    const out: ImageAttachmentInput[] = [];
+    for (const file of files) {
+        const rawType = String(file.type || "").split(";")[0].trim().toLowerCase();
+        if (!rawType.startsWith("image/")) {
+            continue;
+        }
+        try {
+            let mimeType = rawType === "image/jpg" ? "image/jpeg" : rawType;
+            let dataUrl = "";
+            if (DIRECT_WEB_IMAGE_MIMES.has(rawType)) {
+                dataUrl = await readBlobAsDataUrl(file);
+            } else {
+                dataUrl = await transcodeImageToPngDataUrl(file);
+                mimeType = "image/png";
+            }
+            const comma = dataUrl.indexOf(",");
+            if (comma < 0) {
+                continue;
+            }
+            const data = dataUrl.slice(comma + 1).trim();
+            if (!data) {
+                continue;
+            }
+            const fallbackExt = mimeType === "image/jpeg" ? "jpg" : mimeType.slice("image/".length);
+            const fileName = file.name && file.name.trim()
+                ? (DIRECT_WEB_IMAGE_MIMES.has(rawType) ? file.name.trim() : `${file.name.replace(/\.[^.]+$/, "")}.png`)
+                : `截图.${fallbackExt}`;
+            out.push({
+                fileName,
+                mimeType,
+                data,
+                sizeBytes: DIRECT_WEB_IMAGE_MIMES.has(rawType) && file.size > 0 ? file.size : undefined,
+            });
+        } catch {
+            // Skip unreadable image entries without interrupting other files
+        }
+    }
+    return out;
 }

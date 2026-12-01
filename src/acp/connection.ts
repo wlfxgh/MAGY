@@ -42,6 +42,7 @@ export class AcpConnection {
     private readonly proc: ChildProcessWithoutNullStreams;
     private readonly pending = new Map<number, Pending>();
     private readonly decoder: FrameDecoder;
+    private readonly exitPromise: Promise<void>;
     private nextId = 1;
     private closed = false;
     private reportedExit = false;
@@ -60,6 +61,27 @@ export class AcpConnection {
             windowsHide: true,
             detached: process.platform !== "win32",
             shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(binary),
+        });
+        this.exitPromise = new Promise<void>((resolve) => {
+            let resolved = false;
+            let exitTimer: NodeJS.Timeout | undefined;
+            const finish = (): void => {
+                if (resolved) {
+                    return;
+                }
+                resolved = true;
+                if (exitTimer) {
+                    clearTimeout(exitTimer);
+                }
+                resolve();
+            };
+            this.proc.once("close", finish);
+            this.proc.once("error", finish);
+            this.proc.once("exit", () => {
+                if (!resolved) {
+                    exitTimer = setTimeout(finish, 150);
+                }
+            });
         });
         this.proc.stdout.on("data", (chunk: Buffer) => {
             for (const message of this.decoder.push(chunk)) {
@@ -144,22 +166,52 @@ export class AcpConnection {
 
     dispose(): void {
         this.reportedExit = true;
-        const pid = this.proc.pid;
         this.fail(new Error("连接已关闭"));
+        void this.terminateTree();
+    }
+
+    /** Closes the ACP child process tree and waits until OS handles are released. */
+    async disposeAndWait(timeoutMs = 5000): Promise<void> {
+        this.reportedExit = true;
+        this.fail(new Error("连接已关闭"));
+        const terminated = Promise.all([this.terminateTree(), this.exitPromise]).then(() => undefined);
+        let timer: NodeJS.Timeout | undefined;
+        const timeout = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+        });
+        try {
+            await Promise.race([terminated, timeout]);
+        } finally {
+            if (timer) {
+                clearTimeout(timer);
+            }
+        }
+    }
+
+    private terminateTree(): Promise<void> {
+        const pid = this.proc.pid;
         if (process.platform === "win32" && pid) {
-            spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", detached: false });
-            return;
+            return new Promise<void>((resolve) => {
+                const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+                    windowsHide: true,
+                    stdio: "ignore",
+                    detached: false,
+                });
+                killer.once("close", () => resolve());
+                killer.once("error", () => resolve());
+            });
         }
         if (pid && process.platform !== "win32") {
             try {
                 process.kill(-pid, "SIGTERM");
-                return;
+                return Promise.resolve();
             } catch {
                 this.proc.kill("SIGTERM");
-                return;
+                return Promise.resolve();
             }
         }
         this.proc.kill();
+        return Promise.resolve();
     }
 
     private dispatch(message: unknown): void {

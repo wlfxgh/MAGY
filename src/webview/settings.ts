@@ -1,5 +1,6 @@
+import { describeOutputDetail, normalizeOutputDetail, OUTPUT_DETAIL_OPTIONS } from "../chat/outputDetail";
 import { ICON_CLOSE, ICON_EXTERNAL } from "./icons";
-import type { SettingsPatch, SettingsView, UiState, VsCodeApi } from "./types";
+import type { OutputDetailLevel, SettingsPatch, SettingsView, UiState, VsCodeApi } from "./types";
 import { clampFontSize, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, proxyDisplay } from "./utils";
 
 export interface SettingsContext {
@@ -10,6 +11,7 @@ export interface SettingsContext {
     setSettingsOpen: (open: boolean) => void;
     openExtensions?: (tab: "mcp" | "skills") => void;
     resizeInput: () => void;
+    onOutputDetailChange?: () => void;
 }
 
 export function currentSettings(ui: UiState): SettingsView {
@@ -23,6 +25,7 @@ export function currentSettings(ui: UiState): SettingsView {
         binaryPath: String(s?.binaryPath ?? ""),
         cursorDataDir: String(s?.cursorDataDir ?? ""),
         fontSize: clampFontSize(s?.fontSize),
+        outputDetail: normalizeOutputDetail(s?.outputDetail),
     };
 }
 
@@ -75,6 +78,19 @@ function syncProxyHint(settingsEl: HTMLElement, cfg: SettingsView): void {
         proxyHint.textContent = `当前自动继承编辑器代理：${effective}`;
     } else {
         proxyHint.textContent = "当前未启用代理";
+    }
+}
+
+function syncOutputDetailUi(settingsEl: HTMLElement, level: OutputDetailLevel): void {
+    const info = describeOutputDetail(level);
+    for (const btn of settingsEl.querySelectorAll<HTMLButtonElement>(".settings-seg-btn[data-detail-opt]")) {
+        const active = btn.dataset.detailOpt === info.value;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    const hint = settingsEl.querySelector<HTMLElement>('[data-hint="outputDetail"]');
+    if (hint) {
+        hint.textContent = info.description;
     }
 }
 
@@ -212,6 +228,38 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         displayTitle.className = "settings-group-title";
         displayTitle.textContent = "外观与排版";
 
+        const detailField = document.createElement("div");
+        detailField.className = "settings-field";
+        const detailLabel = document.createElement("label");
+        detailLabel.textContent = "输出详细程度";
+        const detailGroup = document.createElement("div");
+        detailGroup.className = "settings-segmented";
+        detailGroup.dataset.field = "outputDetail";
+        detailGroup.setAttribute("role", "group");
+        detailGroup.setAttribute("aria-label", "输出详细程度");
+        for (const opt of OUTPUT_DETAIL_OPTIONS) {
+            const segBtn = document.createElement("button");
+            segBtn.type = "button";
+            segBtn.className = "settings-seg-btn";
+            segBtn.dataset.detailOpt = opt.value;
+            segBtn.textContent = opt.label;
+            segBtn.title = opt.description;
+            segBtn.addEventListener("click", () => {
+                detailGroup.dataset.pendingValue = opt.value;
+                detailGroup.dataset.pendingUntil = String(Date.now() + 3000);
+                ui.state.settings = Object.assign({}, currentSettings(ui), { outputDetail: opt.value });
+                syncOutputDetailUi(settingsEl, opt.value);
+                ctx.onOutputDetailChange?.();
+                vscode.postMessage({ type: "updateSettings", patch: { outputDetail: opt.value } });
+                flashSettingsSaved(ui, settingsEl, `输出：${opt.label}`);
+            });
+            detailGroup.append(segBtn);
+        }
+        const detailHint = document.createElement("div");
+        detailHint.className = "settings-hint";
+        detailHint.dataset.hint = "outputDetail";
+        detailField.append(detailLabel, detailGroup, detailHint);
+
         const fontField = document.createElement("div");
         fontField.className = "settings-field";
         const fontLabel = document.createElement("label");
@@ -291,7 +339,7 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         fontHint.className = "settings-hint";
         fontHint.textContent = `默认 ${DEFAULT_FONT_SIZE} px（范围 ${MIN_FONT_SIZE}–${MAX_FONT_SIZE} px），作用于对话正文、输入框与代码块`;
         fontField.append(fontLabel, fontRow, fontHint);
-        displayGroup.append(displayTitle, fontField);
+        displayGroup.append(displayTitle, detailField, fontField);
 
         const netGroup = document.createElement("div");
         netGroup.className = "settings-group";
@@ -608,6 +656,24 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
     setFieldValue("binaryPath", cfg.binaryPath);
     setFieldValue("cursorDataDir", cfg.cursorDataDir);
     setFieldValue("fontSize", String(cfg.fontSize));
+    const detailEl = settingsEl.querySelector<HTMLElement>('.settings-segmented[data-field="outputDetail"]');
+    if (detailEl) {
+        if (resetInputs) {
+            detailEl.dataset.pendingValue = "";
+            detailEl.dataset.pendingUntil = "";
+            syncOutputDetailUi(settingsEl, cfg.outputDetail);
+        } else {
+            const until = Number(detailEl.dataset.pendingUntil || "0");
+            const pendingVal = detailEl.dataset.pendingValue || "";
+            if (until > 0 && pendingVal !== cfg.outputDetail && Date.now() < until) {
+                syncOutputDetailUi(settingsEl, normalizeOutputDetail(pendingVal));
+            } else {
+                detailEl.dataset.pendingUntil = "";
+                detailEl.dataset.pendingValue = "";
+                syncOutputDetailUi(settingsEl, cfg.outputDetail);
+            }
+        }
+    }
     const decFontBtn = settingsEl.querySelector<HTMLButtonElement>('button[data-font-action="dec"]');
     const incFontBtn = settingsEl.querySelector<HTMLButtonElement>('button[data-font-action="inc"]');
     const resetFontBtn = settingsEl.querySelector<HTMLButtonElement>('button[data-font-action="reset"]');

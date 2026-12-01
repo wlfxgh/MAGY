@@ -288,7 +288,9 @@ export function estimateTokenCost(usage: TokenUsage, modelHint?: string, context
     const pricing = resolveModelPricing(modelHint);
     const cache = computeCacheMetrics(usage);
 
-    const effectiveContext = Math.max(contextUsed || 0, cache.totalInputTokens);
+    // Long-context (>200k) rates depend on per-request context window size when known,
+    // not cumulative multi-step API input sums reported by ACP.
+    const effectiveContext = contextUsed && contextUsed > 0 ? contextUsed : cache.totalInputTokens;
     const isLongContext = Boolean(
         pricing.longContextThreshold
         && effectiveContext > pricing.longContextThreshold,

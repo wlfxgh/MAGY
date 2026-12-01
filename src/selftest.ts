@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { AcpConnection, isAuthError, RpcError } from "./acp/connection";
 import { FrameDecoder } from "./acp/framer";
-import { flattenOptions, mergeTokenUsage, readAntigravityTier, readPromptUsage } from "./acp/content";
+import { flattenOptions, mergeTokenUsage, readAntigravityTier, readPromptCapabilities, readPromptUsage } from "./acp/content";
 import { buildElicitationResponse, parseElicitationRequest } from "./acp/elicitation";
 import {
     ClientTools,
@@ -39,16 +39,19 @@ import { applyContextUsage, applyTurnUsage, ensureChatTokenStats } from "./chat/
 import { formatToolSummary, toDisplayPath } from "./chat/toolFormat";
 import type { ChatRecord } from "./chat/types";
 import { parseCreditsCommandOutput, parseUsageCommandOutput } from "./agent/quota";
-import { displayLineRange, formatAttachedPrompt } from "./chat/prompt";
+import { buildPromptContentBlocks, createImageAttachment, displayLineRange, formatAttachedPrompt, imageMimeFromPath } from "./chat/prompt";
+import { describeOutputDetail, normalizeOutputDetail, resolveDetailsDefaultOpen, shouldHideMessageForDetail } from "./chat/outputDetail";
 import { applyReplayUpdate, finalizeReplay } from "./chat/sessionReplay";
 import {
     createDraftChat,
     isCwdInWorkspace,
+    isFileLockedError,
     isSafeSessionId,
     mergeSessionLists,
     normalizeSessionCwd,
     parseAcpSessionList,
     sanitizeStaleChatRecord,
+    summarizeDeleteError,
     TokenStatsCache,
     type MementoLike,
 } from "./chat/store";
@@ -1166,4 +1169,193 @@ test("AcpConnection rejects pending request and fires exitHandler when process e
     assert.equal(exitFired, true);
     assert.ok(exitedCode === 1 || exitedCode === null);
     conn.dispose();
+});
+
+test("isFileLockedError and summarizeDeleteError classify Windows sharing violations cleanly", () => {
+    const winLock = new Error([
+        "Matched 1 conversation(s) to delete (1.5 MB on disk):",
+        "ID SIZE MODIFIED ROLE TITLE",
+        "88ea993c-c30f-4b0c-bcd5-ee96836ef3b5 1.5 MB 2026-12-01 main Git Commit Message Generator",
+        "Deleted 0 conversation(s), reclaimed 0 B.",
+        "Warning: delete 88ea993c-c30f-4b0c-bcd5-ee96836ef3b5: remove C:\\Users\\test\\.gemini\\antigravity-cli\\conversations\\88ea993c.db: The process cannot access the file because it is being used by another process.",
+        "Error: 1 error(s) occurred during delete",
+    ].join("\n"));
+    assert.equal(isFileLockedError(winLock), true);
+    assert.match(summarizeDeleteError(winLock), /^delete 88ea993c-c30f-4b0c-bcd5-ee96836ef3b5:/);
+    assert.equal(isFileLockedError("另一个程序正在使用此文件，进程无法访问。"), true);
+    assert.equal(isFileLockedError("EBUSY: resource busy or locked"), true);
+    assert.equal(isFileLockedError(new Error("permission denied")), false);
+    assert.equal(summarizeDeleteError(new Error("Matched 1 conversation(s)\nError: 1 error(s) occurred during delete")), "Matched 1 conversation(s)");
+});
+
+test("AcpConnection disposeAndWait waits for child tree exit and suppresses exitHandler", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "magy-dispose-wait-"));
+    try {
+        const conn = new AcpConnection(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+            cwd: tempDir,
+            env: process.env,
+        });
+        let exitFired = false;
+        conn.setExitHandler(() => {
+            exitFired = true;
+        });
+        await conn.disposeAndWait(4000);
+        assert.equal(exitFired, false);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+        assert.equal(fs.existsSync(tempDir), false);
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
+test("estimateTokenCost bases long-context tier on contextUsed and formatChatAsMarkdown reports totalInput", () => {
+    const multiStepUnder200k = estimateTokenCost(
+        {
+            inputTokens: 200_000,
+            cachedReadTokens: 1_000_000,
+            cachedWriteTokens: 0,
+            outputTokens: 10_000,
+            thoughtTokens: 4_000,
+            totalTokens: 1_210_000,
+        },
+        "Gemini 3.1 Pro",
+        138_000,
+    );
+    // contextUsed (138k) <= 200k => standard tier ($2 input, $0.2 cachedRead, $12 output) = $0.40 + $0.20 + $0.12 = $0.72
+    assert.ok(Math.abs(multiStepUnder200k.breakdown.totalCostUsd - 0.72) < 1e-6);
+
+    const md = formatChatAsMarkdown({
+        id: "img-export",
+        title: "图片与 Token 导出",
+        createdAt: 1700000000000,
+        updatedAt: 1700000001000,
+        needsContext: false,
+        tokenStats: {
+            contextUsed: 138_000,
+            contextSize: 1_048_576,
+            total: {
+                inputTokens: 200_000,
+                cachedReadTokens: 1_000_000,
+                cachedWriteTokens: 0,
+                outputTokens: 10_000,
+                thoughtTokens: 4_000,
+                totalTokens: 1_210_000,
+            },
+            turns: 1,
+            modelName: "Gemini 3.1 Pro",
+        },
+        messages: [
+            {
+                id: "u1",
+                role: "user",
+                text: "看下这张图",
+                attachments: [{
+                    id: "att-img",
+                    kind: "image",
+                    fileName: "shot.png",
+                    relativePath: "docs/shot.png",
+                    languageId: "",
+                    startLine: 0,
+                    endLine: 0,
+                    text: "",
+                    mimeType: "image/png",
+                    imageData: "AQID",
+                    sizeBytes: 3,
+                }],
+            },
+        ],
+    });
+    assert.match(md, /总输入 1,200,000：新输入 200,000 \+ 缓存 1,000,000/);
+    assert.match(md, /> 图片：`docs\/shot\.png`/);
+});
+
+test("image attachment helpers validate payloads, build ACP blocks and replay inline images", () => {
+    assert.equal(imageMimeFromPath("screen/Test.PNG"), "image/png");
+    assert.equal(imageMimeFromPath("photo.jpeg"), "image/jpeg");
+    assert.equal(imageMimeFromPath("readme.md"), undefined);
+
+    const parsed = createImageAttachment({
+        fileName: "clipboard.jpg",
+        mimeType: "image/jpg",
+        data: "data:image/jpeg;base64,aGVsbG8=",
+    }, "img-1");
+    assert.ok(parsed.attachment);
+    assert.equal(parsed.attachment.mimeType, "image/jpeg");
+    assert.equal(parsed.attachment.imageData, "aGVsbG8=");
+    assert.equal(parsed.attachment.sizeBytes, 5);
+
+    assert.match(createImageAttachment({ mimeType: "image/svg+xml", data: "PHN2Zz4=" }, "bad1").error || "", /仅支持/);
+    assert.match(createImageAttachment({ mimeType: "image/png", data: "not base64!!" }, "bad2").error || "", /无效/);
+    assert.match(createImageAttachment({ mimeType: "image/png", data: "AQID", sizeBytes: 11 * 1024 * 1024 }, "bad3").error || "", /不能超过/);
+
+    const promptText = formatAttachedPrompt("分析问题", [
+        parsed.attachment,
+        { id: "f1", kind: "file", fileName: "a.ts", relativePath: "src/a.ts", languageId: "", startLine: 0, endLine: 0, text: "" },
+    ]);
+    assert.equal(promptText, "文件路径 `src/a.ts`\n\n分析问题");
+
+    const blocks = buildPromptContentBlocks(promptText, [parsed.attachment]);
+    assert.deepEqual(blocks, [
+        { type: "text", text: "文件路径 `src/a.ts`\n\n分析问题" },
+        { type: "image", mimeType: "image/jpeg", data: "aGVsbG8=" },
+    ]);
+
+    const imageOnly = buildPromptContentBlocks("", [parsed.attachment]);
+    assert.deepEqual(imageOnly, [
+        { type: "image", mimeType: "image/jpeg", data: "aGVsbG8=" },
+    ]);
+
+    assert.deepEqual(
+        readPromptCapabilities({ agentCapabilities: { promptCapabilities: { image: true, audio: false, embeddedContext: true } } }),
+        { image: true, audio: false, embeddedContext: true },
+    );
+
+    const chat = createDraftChat({ id: "replay-img", acpSessionId: "replay-img", draft: false });
+    const replayed = applyReplayUpdate(chat, {
+        sessionUpdate: "user_message_chunk",
+        content: [
+            { type: "text", text: "看看报错" },
+            { type: "image", mimeType: "image/png", data: "AQID" },
+        ],
+    }, []);
+    assert.equal(replayed.changedMessages.length, 1);
+    assert.equal(chat.messages[0].text, "看看报错");
+    assert.equal(chat.messages[0].attachments?.length, 1);
+    assert.equal(chat.messages[0].attachments?.[0].kind, "image");
+    assert.equal(chat.messages[0].attachments?.[0].imageData, "AQID");
+});
+
+test("outputDetail settings normalize cleanly and control thought visibility and tool collapse across tiers", () => {
+    assert.equal(normalizeOutputDetail(undefined), "standard");
+    assert.equal(normalizeOutputDetail("UNKNOWN"), "standard");
+    assert.equal(normalizeOutputDetail(" Concise "), "concise");
+    assert.equal(normalizeOutputDetail("DETAILED"), "detailed");
+    assert.equal(normalizeOutputDetail("verbose"), "verbose");
+    assert.equal(describeOutputDetail("standard").label, "标准");
+
+    // Only concise hides non-failed thoughts
+    assert.equal(shouldHideMessageForDetail({ role: "thought", status: "completed" }, "concise"), true);
+    assert.equal(shouldHideMessageForDetail({ role: "thought", status: "in_progress" }, "concise"), true);
+    assert.equal(shouldHideMessageForDetail({ role: "thought", status: "failed" }, "concise"), false);
+    assert.equal(shouldHideMessageForDetail({ role: "tool", status: "completed" }, "concise"), false);
+    assert.equal(shouldHideMessageForDetail({ role: "thought", status: "completed" }, "standard"), false);
+
+    // concise & standard collapse both active and completed tools/thoughts, expanding only failures
+    for (const tier of ["concise", "standard"] as const) {
+        assert.equal(resolveDetailsDefaultOpen({ detail: tier, role: "tool", kind: "read", status: "in_progress", hasDiffs: false, hasBody: true }), false);
+        assert.equal(resolveDetailsDefaultOpen({ detail: tier, role: "tool", kind: "edit", status: "completed", hasDiffs: true, hasBody: true }), false);
+        assert.equal(resolveDetailsDefaultOpen({ detail: tier, role: "thought", kind: "", status: "in_progress", hasDiffs: false, hasBody: true }), false);
+        assert.equal(resolveDetailsDefaultOpen({ detail: tier, role: "tool", kind: "execute", status: "failed", hasDiffs: false, hasBody: true }), true);
+    }
+
+    // detailed expands active steps and retains completed edits/diffs while folding reads
+    assert.equal(resolveDetailsDefaultOpen({ detail: "detailed", role: "tool", kind: "read", status: "in_progress", hasDiffs: false, hasBody: true }), true);
+    assert.equal(resolveDetailsDefaultOpen({ detail: "detailed", role: "tool", kind: "read", status: "completed", hasDiffs: false, hasBody: true }), false);
+    assert.equal(resolveDetailsDefaultOpen({ detail: "detailed", role: "tool", kind: "edit", status: "completed", hasDiffs: true, hasBody: true }), true);
+    assert.equal(resolveDetailsDefaultOpen({ detail: "detailed", role: "thought", kind: "", status: "completed", hasDiffs: false, hasBody: true }), false);
+
+    // verbose expands thoughts and all non-empty tool cards while keeping empty cards collapsed
+    assert.equal(resolveDetailsDefaultOpen({ detail: "verbose", role: "thought", kind: "", status: "completed", hasDiffs: false, hasBody: true }), true);
+    assert.equal(resolveDetailsDefaultOpen({ detail: "verbose", role: "tool", kind: "read", status: "completed", hasDiffs: false, hasBody: true }), true);
+    assert.equal(resolveDetailsDefaultOpen({ detail: "verbose", role: "tool", kind: "read", status: "completed", hasDiffs: false, hasBody: false }), false);
 });

@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { contentText, extractDiffs } from "../acp/content";
+import { contentText, extractContentImages, extractDiffs } from "../acp/content";
 import { asRecord, clip } from "../util";
+import { createImageAttachment } from "./prompt";
 import { blankMessage, sanitizeStaleChatRecord } from "./store";
 import { applyContextUsage } from "./tokenStats";
 import { formatToolSummary, inferToolKind, toDisplayPath, toolBody } from "./toolFormat";
-import type { ChatRecord, StoredMessage } from "./types";
+import type { ChatRecord, CodeAttachment, StoredMessage } from "./types";
 
 export interface AppliedUpdate {
     changedMessages: StoredMessage[];
@@ -102,15 +103,35 @@ export function applyReplayUpdate(
     let metaChanged = false;
 
     if (kind === "user_message_chunk") {
-        const chunk = contentText(update.content);
-        if (chunk) {
+        const inlineImages = extractContentImages(update.content);
+        const rawBlocks = Array.isArray(update.content) ? update.content : [update.content];
+        const filteredTextContent = inlineImages.length
+            ? rawBlocks.filter((item) => {
+                const r = asRecord(item);
+                return !(r.type === "image" && typeof r.data === "string" && r.data.trim());
+            })
+            : update.content;
+        const chunk = contentText(filteredTextContent);
+        const replayedAttachments: CodeAttachment[] = [];
+        for (const img of inlineImages) {
+            const built = createImageAttachment({ mimeType: img.mimeType, data: img.data }, randomUUID());
+            if (built.attachment) {
+                replayedAttachments.push(built.attachment);
+            }
+        }
+        if (chunk || replayedAttachments.length) {
             finalizeThoughts(chat, "completed");
             const last = chat.messages.at(-1);
             if (last && last.role === "user" && !last.imported) {
-                last.text += chunk;
+                if (chunk) {
+                    last.text += chunk;
+                }
+                if (replayedAttachments.length) {
+                    last.attachments = [...(last.attachments ?? []), ...replayedAttachments];
+                }
                 changedMessages.push(last);
             } else {
-                const msg = blankMessage("user", chunk);
+                const msg = blankMessage("user", chunk, replayedAttachments.length ? { attachments: replayedAttachments } : undefined);
                 chat.messages.push(msg);
                 changedMessages.push(msg);
             }

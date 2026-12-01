@@ -12,11 +12,42 @@ export interface AuthChoice {
     name: string;
 }
 
+export interface PromptCapabilities {
+    image: boolean;
+    audio: boolean;
+    embeddedContext: boolean;
+}
+
+export function readPromptCapabilities(value: unknown): PromptCapabilities {
+    const caps = asRecord(asRecord(value).agentCapabilities);
+    const prompt = asRecord(caps.promptCapabilities ?? caps.prompt_capabilities);
+    return {
+        image: Boolean(prompt.image),
+        audio: Boolean(prompt.audio),
+        embeddedContext: Boolean(prompt.embeddedContext ?? prompt.embedded_context),
+    };
+}
+
 export function contentText(content: unknown): string {
     if (Array.isArray(content)) {
         return content.map((item) => textOfBlock(item)).join("");
     }
     return textOfBlock(content);
+}
+
+/** Extracts inline `{ type: "image", mimeType, data }` blocks from ACP content payloads. */
+export function extractContentImages(content: unknown): Array<{ mimeType: string; data: string }> {
+    const items = Array.isArray(content) ? content : [content];
+    const images: Array<{ mimeType: string; data: string }> = [];
+    for (const item of items) {
+        const record = asRecord(item);
+        if (record.type === "image" && typeof record.mimeType === "string" && typeof record.data === "string" && record.data.trim()) {
+            images.push({ mimeType: record.mimeType, data: record.data });
+        } else if (record.type === "content" && record.content) {
+            images.push(...extractContentImages(record.content));
+        }
+    }
+    return images;
 }
 
 export function extractDiffs(content: unknown): ToolDiff[] {

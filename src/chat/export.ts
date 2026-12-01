@@ -41,7 +41,10 @@ export function formatChatAsMarkdown(chat: ChatRecord): string {
             extra.push(`API 估算 ${formatUsd(estimated)}`);
         }
         const suffix = extra.length ? ` · ${extra.join(" · ")}` : "";
-        metaParts.push(`累计 Token：${t.totalTokens.toLocaleString("en-US")}（输入 ${t.inputTokens.toLocaleString("en-US")} / 输出 ${t.outputTokens.toLocaleString("en-US")}）${suffix}`);
+        const inputBreakdown = cache.cachedReadTokens > 0
+            ? `（总输入 ${cache.totalInputTokens.toLocaleString("en-US")}：新输入 ${cache.uncachedInputTokens.toLocaleString("en-US")} + 缓存 ${cache.cachedReadTokens.toLocaleString("en-US")}${cache.cachedWriteTokens > 0 ? ` + 写入 ${cache.cachedWriteTokens.toLocaleString("en-US")}` : ""} / 输出 ${t.outputTokens.toLocaleString("en-US")}）`
+            : `（输入 ${cache.totalInputTokens.toLocaleString("en-US")} / 输出 ${t.outputTokens.toLocaleString("en-US")}）`;
+        metaParts.push(`累计 Token：${t.totalTokens.toLocaleString("en-US")}${inputBreakdown}${suffix}`);
     }
     lines.push(`> ${metaParts.join(" · ")}`);
 
@@ -138,6 +141,10 @@ function formatMessageMarkdown(message: StoredMessage): string {
 }
 
 function formatAttachmentMarkdown(att: CodeAttachment): string {
+    if (att.kind === "image") {
+        const label = att.relativePath || att.fileName || "粘贴图片";
+        return `> 图片：\`${label}\``;
+    }
     if (att.kind === "directory") {
         return `> 目录：\`${att.relativePath}\``;
     }

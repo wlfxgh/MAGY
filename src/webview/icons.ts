@@ -35,6 +35,9 @@ export function iconSvg(kind: string): string {
 }
 
 export function attachmentIconSvg(kind: AttachmentKind | string): string {
+    if (kind === "image") {
+        return '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><rect x="6" y="8" width="36" height="32" rx="4" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><circle cx="17" cy="18.5" r="3" fill="currentColor"/><path d="M9 35L19 25L27 32L32 27L39 34" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
     if (kind === "directory") {
         return '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M5 8C5 6.89543 5.89543 6 7 6H19L24 12H41C42.1046 12 43 12.8954 43 14V40C43 41.1046 42.1046 42 41 42H7C5.89543 42 5 41.1046 5 40V8Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><path d="M43 22H5" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round"/></svg>';
     }

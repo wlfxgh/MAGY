@@ -1,4 +1,5 @@
 import type { VsCodeApi } from "./types";
+import { readImageFilesToInputs } from "./utils";
 
 interface ElectronFile extends File {
     path?: string;
@@ -161,16 +162,27 @@ export function initDragAndDrop(composerEl: HTMLElement | null, vscode: VsCodeAp
     }, true);
 
     window.addEventListener("drop", (event) => {
-        const resourceDrop = hasFileOrResourceDrop(event.dataTransfer);
-        const items = extractDroppedPaths(event.dataTransfer);
+        const dt = event.dataTransfer;
+        const resourceDrop = hasFileOrResourceDrop(dt);
+        const items = extractDroppedPaths(dt);
+        const virtualImages = dt?.files
+            ? Array.from(dt.files).filter((file) => !(file as ElectronFile).path && String(file.type || "").startsWith("image/"))
+            : [];
         setDropActive(false);
-        if (!resourceDrop && !items.length) {
+        if (!resourceDrop && !items.length && !virtualImages.length) {
             return;
         }
         event.preventDefault();
         event.stopPropagation();
         if (items.length) {
             vscode.postMessage({ type: "addDroppedPaths", items });
+        }
+        if (virtualImages.length) {
+            void readImageFilesToInputs(virtualImages).then((images) => {
+                if (images.length) {
+                    vscode.postMessage({ type: "addImages", images });
+                }
+            });
         }
     }, true);
 }

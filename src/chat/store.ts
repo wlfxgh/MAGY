@@ -6,6 +6,7 @@ import type { ChatMeta, ChatRecord, ChatTokenStats, StoredMessage } from "./type
 
 const SESSION_TOKEN_STATS_KEY = "magy.sessionTokenStats";
 const MAX_CACHED_SESSION_STATS = 120;
+const FILE_LOCKED_RE = /being used by another process|used by another process|another process.*using|resource busy or locked|\bebusy\b|sharing violation|另一个程序正在使用此文件|正由另一进程使用/i;
 
 export interface MementoLike {
     get<T>(key: string): T | undefined;
@@ -234,6 +235,32 @@ export class TokenStatsCache {
 /** Validates an AGY session ID before passing to CLI subcommands. */
 export function isSafeSessionId(id: string): boolean {
     return /^[0-9a-f-]{8,64}$/i.test(id) && !id.startsWith("-");
+}
+
+/** Detects Windows/POSIX file lock failures when removing a conversation database. */
+export function isFileLockedError(error: unknown): boolean {
+    const text = error instanceof Error ? error.message : String(error ?? "");
+    return FILE_LOCKED_RE.test(text);
+}
+
+/** Condenses multi-line `agy conversations clean` failure output for notifications. */
+export function summarizeDeleteError(error: unknown): string {
+    const text = (error instanceof Error ? error.message : String(error ?? "")).trim();
+    if (!text) {
+        return "未知错误";
+    }
+    const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const warning = lines.find((line) => /^warning:\s*delete\b/i.test(line))
+        ?? lines.find((line) => /^warning:/i.test(line));
+    if (warning) {
+        return warning.replace(/^warning:\s*/i, "").trim();
+    }
+    const errLine = lines.find((line) => /^error:/i.test(line) && !/^error:\s*\d+\s+error\(s\)/i.test(line));
+    if (errLine) {
+        return errLine.replace(/^error:\s*/i, "").trim();
+    }
+    const informative = lines.filter((line) => !/^error:\s*\d+\s+error\(s\)/i.test(line));
+    return informative[informative.length - 1] ?? lines[lines.length - 1] ?? text;
 }
 
 /** Deletes a saved AGY conversation on disk via `agy conversations clean --yes <id>`. */

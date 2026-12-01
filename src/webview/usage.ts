@@ -137,7 +137,9 @@ export function renderUsagePill(pillEl: HTMLButtonElement | null, ui: UiState, i
         if (totalCost > 0) {
             text += ` · ${formatUsd(totalCost)}`;
         }
-        tips.push(`对话累计：${formatExactNumber(stats.total.totalTokens)} tokens（输入 ${formatExactNumber(stats.total.inputTokens)} / 输出 ${formatExactNumber(stats.total.outputTokens)}）`);
+        tips.push(
+            `对话累计：${formatExactNumber(stats.total.totalTokens)} tokens（总输入 ${formatExactNumber(est.cache.totalInputTokens)}${est.cache.cachedReadTokens > 0 ? `，新输入 ${formatExactNumber(est.cache.uncachedInputTokens)} + 缓存 ${formatExactNumber(est.cache.cachedReadTokens)}` : ""} / 输出 ${formatExactNumber(stats.total.outputTokens)}）`,
+        );
         if (est.cache.totalInputTokens > 0) {
             tips.push(`缓存命中率：${formatHitRate(est.cache.cacheHitRate)}（命中 ${formatExactNumber(est.cache.cachedReadTokens)} / 总输入 ${formatExactNumber(est.cache.totalInputTokens)}）`);
         }
@@ -261,11 +263,20 @@ function renderTokenSection(
     const totalVal = total.totalTokens > 0 ? total.totalTokens : stats.contextUsed;
     const hitRateLabel = cache.totalInputTokens > 0 ? formatHitRate(cache.cacheHitRate) : "—";
     const hitRateHint = cache.cachedReadTokens > 0
-        ? `命中 ${formatTokenCount(cache.cachedReadTokens)} / ${formatTokenCount(cache.totalInputTokens)}`
+        ? `命中 ${formatTokenCount(cache.cachedReadTokens)} / 输入 ${formatTokenCount(cache.totalInputTokens)}`
         : "暂无缓存命中";
     const hitRateTitle = cache.totalInputTokens > 0
         ? `缓存读取 ${formatExactNumber(cache.cachedReadTokens)} / 总输入 ${formatExactNumber(cache.totalInputTokens)} (${hitRateLabel})${cache.cachedWriteTokens > 0 ? ` · 缓存写入 ${formatExactNumber(cache.cachedWriteTokens)}` : ""}`
         : "暂无输入数据";
+    const thoughtIncluded = total.thoughtTokens > 0 && cache.billableOutputTokens <= total.outputTokens;
+    const totalTitle = `总计 ${formatExactNumber(totalVal)} tokens（总输入 ${formatExactNumber(cache.totalInputTokens)} + ${thoughtIncluded ? "输出(含思考)" : "输出"} ${formatExactNumber(cache.billableOutputTokens)}）`;
+    const inputBreakdownParts = [`新输入 ${formatTokenCount(cache.uncachedInputTokens)}`];
+    if (cache.cachedReadTokens > 0) {
+        inputBreakdownParts.push(`缓存 ${formatTokenCount(cache.cachedReadTokens)}`);
+    }
+    if (cache.cachedWriteTokens > 0) {
+        inputBreakdownParts.push(`写入 ${formatTokenCount(cache.cachedWriteTokens)}`);
+    }
 
     const costTitleParts = [
         `估算依据：${pricing.label}`,
@@ -281,7 +292,14 @@ function renderTokenSection(
     }
 
     grid.append(
-        makeMetricCell("总计 Token", formatTokenCount(totalVal), `${formatExactNumber(totalVal)} tokens`),
+        makeMetricCell(
+            "总计 Token",
+            formatTokenCount(totalVal),
+            totalTitle,
+            (cache.cachedReadTokens > 0 || (stats.contextUsed > 0 && totalVal > stats.contextUsed))
+                ? "多步调用累计"
+                : undefined,
+        ),
         makeMetricCell("缓存命中率", hitRateLabel, hitRateTitle, hitRateHint),
         makeMetricCell(
             "估算 API 花费",
@@ -291,14 +309,28 @@ function renderTokenSection(
         ),
         makeMetricCell(
             "输入 Token",
-            formatTokenCount(cache.uncachedInputTokens),
-            cache.cachedReadTokens > 0
-                ? `非缓存输入 ${formatExactNumber(cache.uncachedInputTokens)} · 缓存读取 ${formatExactNumber(cache.cachedReadTokens)}${cache.cachedWriteTokens > 0 ? ` · 缓存写入 ${formatExactNumber(cache.cachedWriteTokens)}` : ""}`
-                : `${formatExactNumber(cache.uncachedInputTokens)} tokens`,
-            cache.cachedReadTokens > 0 ? `含缓存 ${formatTokenCount(cache.cachedReadTokens)}` : undefined,
+            formatTokenCount(cache.totalInputTokens),
+            cache.cachedReadTokens > 0 || cache.cachedWriteTokens > 0
+                ? `总输入 ${formatExactNumber(cache.totalInputTokens)} · 新输入 ${formatExactNumber(cache.uncachedInputTokens)}${cache.cachedReadTokens > 0 ? ` · 缓存读取 ${formatExactNumber(cache.cachedReadTokens)}` : ""}${cache.cachedWriteTokens > 0 ? ` · 缓存写入 ${formatExactNumber(cache.cachedWriteTokens)}` : ""}`
+                : `${formatExactNumber(cache.totalInputTokens)} tokens`,
+            (cache.cachedReadTokens > 0 || cache.cachedWriteTokens > 0) ? inputBreakdownParts.join(" · ") : undefined,
         ),
-        makeMetricCell("输出 Token", formatTokenCount(total.outputTokens), `${formatExactNumber(total.outputTokens)} tokens`),
-        makeMetricCell("思考 Token", formatTokenCount(total.thoughtTokens), `${formatExactNumber(total.thoughtTokens)} tokens`),
+        makeMetricCell(
+            "输出 Token",
+            formatTokenCount(total.outputTokens),
+            thoughtIncluded
+                ? `共 ${formatExactNumber(total.outputTokens)} tokens（含思考 ${formatExactNumber(total.thoughtTokens)}）`
+                : `${formatExactNumber(total.outputTokens)} tokens`,
+            total.thoughtTokens > 0 ? (thoughtIncluded ? `含思考 ${formatTokenCount(total.thoughtTokens)}` : "不含思考") : undefined,
+        ),
+        makeMetricCell(
+            "思考 Token",
+            formatTokenCount(total.thoughtTokens),
+            total.thoughtTokens > 0
+                ? `${formatExactNumber(total.thoughtTokens)} tokens（${thoughtIncluded ? "已含于输出 Token" : "独立计费输出"}）`
+                : "0 tokens",
+            total.thoughtTokens > 0 ? (thoughtIncluded ? "已计入输出" : "独立计费") : undefined,
+        ),
     );
     group.append(grid);
 
@@ -311,10 +343,13 @@ function renderTokenSection(
         const summary = document.createElement("div");
         summary.className = "usage-last-turn";
         const parts = [
-            `输入 ${formatTokenCount(lastCache.uncachedInputTokens)}`,
+            `新输入 ${formatTokenCount(lastCache.uncachedInputTokens)}`,
         ];
         if (lastCache.cachedReadTokens > 0) {
             parts.push(`缓存 ${formatTokenCount(lastCache.cachedReadTokens)} (${formatHitRate(lastCache.cacheHitRate)})`);
+        }
+        if (lastCache.cachedWriteTokens > 0) {
+            parts.push(`写入 ${formatTokenCount(lastCache.cachedWriteTokens)}`);
         }
         parts.push(`输出 ${formatTokenCount(last.outputTokens)}`);
         if (last.thoughtTokens > 0) {
@@ -329,7 +364,10 @@ function renderTokenSection(
 
     const note = document.createElement("div");
     note.className = "usage-footnote";
-    note.textContent = `按 ${pricing.label} 公开 API 费率估算（仅供参考，订阅账号不另扣 API 费用）。`;
+    const ruleSummary = total.thoughtTokens > 0
+        ? (thoughtIncluded ? "总计按多步调用累计（含缓存读取），思考 Token 已计入输出；" : "总计按多步调用累计（含缓存读取）；")
+        : "总计按多步调用累计（含缓存读取）；";
+    note.textContent = `${ruleSummary}按 ${pricing.label} 公开 API 费率估算（仅供参考，订阅账号不另扣 API 费用）。`;
     group.append(note);
 
     const contextPct = stats.contextSize > 0 ? stats.contextUsed / stats.contextSize : 0;

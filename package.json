@@ -2,7 +2,7 @@
   "name": "magy",
   "displayName": "MAGY - Antigravity (反重力) AI",
   "description": "在 VS Code 和 Cursor 侧边栏中使用 Antigravity（反重力 / agy）AI 编程助手，支持代码上下文引用、交互式问答、用量统计与 Cursor 对话导入。",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "publisher": "wlfxgh",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -236,6 +236,23 @@
           "minimum": 11,
           "maximum": 22,
           "markdownDescription": "侧边栏字体大小（单位：px，范围 11–22，默认 14）。"
+        },
+        "magy.outputDetail": {
+          "type": "string",
+          "default": "standard",
+          "enum": [
+            "concise",
+            "standard",
+            "detailed",
+            "verbose"
+          ],
+          "enumDescriptions": [
+            "简洁：隐藏思考过程，工具调用默认折叠并精简摘要",
+            "标准：思考与工具均默认折叠（含执行中），点击按需展开",
+            "详细：执行中自动展开，完成后保留代码改动 Diff 与失败详情",
+            "完整：始终默认展开全部思考过程与工具调用明细"
+          ],
+          "markdownDescription": "对话流输出详细程度（默认 `standard`）。可在 MAGY 设置面板实时切换。"
         }
       }
     }
