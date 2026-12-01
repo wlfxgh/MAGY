@@ -52,7 +52,7 @@ export function createDraftChat(partial: Partial<ChatRecord> = {}): ChatRecord {
         acpSessionId: partial.acpSessionId,
         draft: partial.draft ?? !partial.acpSessionId,
         needsContext: partial.needsContext ?? false,
-        contextText: partial.contextText,
+        importedHistory: partial.importedHistory,
         tokenStats: partial.tokenStats,
         messages: partial.messages ?? [],
     };

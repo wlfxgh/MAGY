@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import type { CodeAttachment, ImageAttachmentInput } from "./types";
 
+export const MAX_ATTACHMENT_TEXT_CHARS = 48_000;
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_IMAGE_ATTACHMENTS = 8;
 
@@ -74,13 +75,11 @@ export function createImageAttachment(
         return { error: "图片编码无效，无法读取" };
     }
 
-    const sizeBytes = typeof input.sizeBytes === "number" && Number.isFinite(input.sizeBytes) && input.sizeBytes > 0
-        ? Math.round(input.sizeBytes)
-        : imageByteSizeFromBase64(compactBase64);
+    const sizeBytes = imageByteSizeFromBase64(compactBase64);
     if (sizeBytes <= 0) {
         return { error: "图片内容为空" };
     }
-    if (sizeBytes > MAX_IMAGE_BYTES) {
+    if (sizeBytes > MAX_IMAGE_BYTES || (input.sizeBytes ?? 0) > MAX_IMAGE_BYTES) {
         return { error: `单张图片不能超过 ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))} MB` };
     }
 
@@ -106,23 +105,39 @@ export function createImageAttachment(
     };
 }
 
+function formatTextAttachment(item: CodeAttachment): string {
+    if (item.kind === "directory") {
+        return `目录路径 \`${item.relativePath}\``;
+    }
+    if (item.kind === "file" || (!item.startLine && !item.text)) {
+        return `文件路径 \`${item.relativePath}\``;
+    }
+    const range = item.startLine === item.endLine ? `第 ${item.startLine} 行` : `第 ${item.startLine}–${item.endLine} 行`;
+    const language = item.languageId && item.languageId !== "plaintext" ? item.languageId : "";
+    return `文件 \`${item.relativePath}\` ${range}\n\`\`\`${language}\n${item.text.replace(/\s+$/, "")}\n\`\`\``;
+}
+
+/** Counts the actual serialized text (including paths, fences and separators). Images are separate ACP blocks. */
+export function fitsAttachmentTextBudget(attachments: readonly CodeAttachment[]): boolean {
+    let chars = 0;
+    for (const item of attachments) {
+        if (item.kind === "image") {
+            continue;
+        }
+        chars += (chars ? 2 : 0) + formatTextAttachment(item).length;
+        if (chars > MAX_ATTACHMENT_TEXT_CHARS) {
+            return false;
+        }
+    }
+    return true;
+}
+
 export function formatAttachedPrompt(text: string, attachments: readonly CodeAttachment[]): string {
     const body = text.trim();
-    const textAttachments = attachments.filter((item) => item.kind !== "image");
-    if (!textAttachments.length) {
+    const blocks = attachments.filter((item) => item.kind !== "image").map(formatTextAttachment).join("\n\n");
+    if (!blocks) {
         return body;
     }
-    const blocks = textAttachments.map((item) => {
-        if (item.kind === "directory") {
-            return `目录路径 \`${item.relativePath}\``;
-        }
-        if (item.kind === "file" || (!item.startLine && !item.text)) {
-            return `文件路径 \`${item.relativePath}\``;
-        }
-        const range = item.startLine === item.endLine ? `第 ${item.startLine} 行` : `第 ${item.startLine}–${item.endLine} 行`;
-        const language = item.languageId && item.languageId !== "plaintext" ? item.languageId : "";
-        return `文件 \`${item.relativePath}\` ${range}\n\`\`\`${language}\n${item.text.replace(/\s+$/, "")}\n\`\`\``;
-    }).join("\n\n");
     return body ? `${blocks}\n\n${body}` : blocks;
 }
 

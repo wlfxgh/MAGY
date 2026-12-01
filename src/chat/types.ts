@@ -191,11 +191,16 @@ export interface ChatMeta {
     totalTokens?: number;
 }
 
+export interface ContinuationHistory {
+    blocks: string[];
+    omitted: number;
+}
+
 export interface ChatRecord extends ChatMeta {
     createdAt: number;
     draft?: boolean;
     needsContext: boolean;
-    contextText?: string;
+    importedHistory?: ContinuationHistory & { title?: string };
     tokenStats?: ChatTokenStats;
     messages: StoredMessage[];
 }

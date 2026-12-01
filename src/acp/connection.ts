@@ -8,6 +8,18 @@ export class RpcError extends Error {
     }
 }
 
+/** Synchronous transport failure before a JSON-RPC request could be written. */
+export class RequestNotSentError extends Error {}
+
+export function canReplaceSession(error: unknown): boolean {
+    if (!(error instanceof RpcError)) {
+        return false;
+    }
+    // ACP ResourceNotFound and MethodNotFound (older agents without session/resume).
+    return error.code === -32002 || error.code === -32601
+        || /(?:unknown|no such) (?:session|conversation)|(?:session|conversation)\b[^\n]{0,160}?(?:not found|does not exist)/i.test(error.message);
+}
+
 const AUTH_MESSAGE_RE = /authentication required|auth_required|unauthenticated|not logged in|login required|sign in required|需要登录|请登录/i;
 const NON_AUTH_MESSAGE_RE = /timeout|timed out|deadline exceeded|econn|enotfound|eai_again|etimedout|proxy|connectex|connection refused|network|tls|certificate|socket|eof|closed|rate limit|quota|resource exhausted|not found|invalid params/i;
 
@@ -155,7 +167,7 @@ export class AcpConnection {
                 if (timer) {
                     clearTimeout(timer);
                 }
-                reject(error instanceof Error ? error : new Error(String(error)));
+                reject(new RequestNotSentError(error instanceof Error ? error.message : String(error), { cause: error }));
             }
         });
     }

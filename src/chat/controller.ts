@@ -3,14 +3,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import * as vscode from "vscode";
-import { AcpConnection, RpcError, isAuthError } from "../acp/connection";
+import { AcpConnection, RpcError, RequestNotSentError, canReplaceSession, isAuthError } from "../acp/connection";
 import { contentText, flattenOptions, readAntigravityTier, readAuthMethods, readPromptCapabilities, readPromptUsage, readStopReason } from "../acp/content";
 import { buildElicitationResponse, parseElicitationRequest } from "../acp/elicitation";
 import { ClientTools } from "../acp/tools";
 import { loadWorkspaceAcpMcpServers } from "../agent/extensions";
 import { fetchCreditsQuota, fetchUsageQuota } from "../agent/quota";
 import { AgyRuntime, createAbortError, isAbortError, type RuntimeInfo } from "../agent/runtime";
-import { buildContinuation, titleFrom } from "../cursor/parse";
+import { buildContinuation, captureContinuation, titleFrom } from "../cursor/parse";
 import { agentEnv, normalizeFontSize, normalizeOutputDetail, readSettings, workspaceCwd, workspacePaths, type AgySettings } from "../settings";
 import { asRecord, clip, errorMessage, normalizeProxy, redactProxy, resolveProxy, withNetworkHint } from "../util";
 import { CursorBridge, fromTranscript, toTranscript } from "./cursorBridge";
@@ -18,7 +18,7 @@ import { formatChatAsJson, formatChatAsMarkdown, sanitizeExportFileName } from "
 import { ExtensionBridge } from "./extensionHandlers";
 import { openChatLink, openWorkspaceFile, resolveLocalEntryUri, revealWorkspacePath } from "./fileLinks";
 import { CACHED_QUOTA_KEY, loadCachedQuota, saveCachedQuota } from "./quotaCache";
-import { buildPromptContentBlocks, createImageAttachment, displayLineRange, formatAttachedPrompt, imageMimeFromPath, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES } from "./prompt";
+import { buildPromptContentBlocks, createImageAttachment, displayLineRange, fitsAttachmentTextBudget, formatAttachedPrompt, imageMimeFromPath, MAX_ATTACHMENT_TEXT_CHARS, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES } from "./prompt";
 import { applyReplayUpdate, applyToolUpdate, finalizeReplay, finalizeThoughts } from "./sessionReplay";
 import { blankMessage, createDraftChat, deleteAgyConversation, isCwdInWorkspace, isFileLockedError, isSafeSessionId, mergeSessionLists, normalizeSessionCwd, parseAcpSessionList, sanitizeStaleChatRecord, summarizeDeleteError, TokenStatsCache } from "./store";
 import { applyContextUsage, applyTurnUsage } from "./tokenStats";
@@ -43,11 +43,23 @@ interface PendingElicitation {
 interface Outgoing {
     chatId: string;
     chat?: ChatRecord;
+    message?: StoredMessage;
     text: string;
     attachments: CodeAttachment[];
 }
 
+interface LivePrompt {
+    sessionId: string;
+    chat: ChatRecord;
+    message: StoredMessage;
+    contextPrompt?: string;
+    updateUsage?: TokenUsage;
+    finalUsage?: TokenUsage;
+    stopReason?: string;
+}
+
 interface LoadingSessionState {
+    foreground: boolean;
     sessionId: string;
     chat: ChatRecord;
     token: string;
@@ -102,7 +114,9 @@ export class ChatController implements vscode.Disposable {
     private readonly permissionWaiters = new Map<string, (optionId: string | null) => void>();
     private readonly elicitationQueue: PendingElicitation[] = [];
     private turnToken = "";
-    private recordedUsageTurnToken = "";
+    private livePrompt?: LivePrompt;
+    private readonly uncertainContinuations = new WeakMap<ChatRecord, LivePrompt>();
+    private readonly unconfirmedMessages = new WeakSet<StoredMessage>();
     private connectionPromise: Promise<void> | undefined;
     private connectGeneration = 0;
     private connectAbort: AbortController | undefined;
@@ -270,7 +284,7 @@ export class ChatController implements vscode.Disposable {
             imported: true,
             draft: true,
             needsContext: source.some((message) => message.role === "user" || message.role === "assistant"),
-            contextText: buildContinuation(title, source),
+            importedHistory: { ...captureContinuation(source), title },
             messages,
         });
         this.active = chat;
@@ -897,6 +911,7 @@ export class ChatController implements vscode.Disposable {
             : path.basename(document.fileName);
         const relativePath = relative.replace(/\\/g, "/");
         let added = 0;
+        let skipped = 0;
         for (const selection of editor.selections) {
             if (selection.isEmpty) {
                 continue;
@@ -916,11 +931,13 @@ export class ChatController implements vscode.Disposable {
                 endLine: range.endLine,
                 text: clip(text, 20000),
             };
-            const key = attachmentKey(attachment);
-            this.draft = this.draft.filter((item) => attachmentKey(item) !== key);
-            this.draft.push(attachment);
-            added += 1;
+            if (this.appendTextDraft(attachment)) {
+                added++;
+            } else {
+                skipped++;
+            }
         }
+        this.warnSkippedAttachments(skipped);
         if (!added) {
             return;
         }
@@ -1039,8 +1056,26 @@ export class ChatController implements vscode.Disposable {
         return { added: true };
     }
 
+    private appendTextDraft(attachment: CodeAttachment): boolean {
+        const key = attachmentKey(attachment);
+        const draft = this.draft.filter((item) => item.kind === "image" || attachmentKey(item) !== key);
+        draft.push(attachment);
+        if (!fitsAttachmentTextBudget(draft)) {
+            return false;
+        }
+        this.draft = draft;
+        return true;
+    }
+
+    private warnSkippedAttachments(skipped: number): void {
+        if (skipped) {
+            void vscode.window.showWarningMessage(`单条消息的文本附件上限为 ${MAX_ATTACHMENT_TEXT_CHARS} 个字符，已跳过 ${skipped} 个附件。可缩小选区或仅添加文件路径。`);
+        }
+    }
+
     private async attachUris(uris: readonly vscode.Uri[]): Promise<number> {
         let added = 0;
+        let skipped = 0;
         const errors: string[] = [];
         for (const uri of uris) {
             if (uri.scheme !== "file") {
@@ -1099,14 +1134,16 @@ export class ChatController implements vscode.Disposable {
                 endLine: 0,
                 text: "",
             };
-            const key = attachmentKey(attachment);
-            this.draft = this.draft.filter((item) => attachmentKey(item) !== key);
-            this.draft.push(attachment);
-            added += 1;
+            if (this.appendTextDraft(attachment)) {
+                added++;
+            } else {
+                skipped++;
+            }
         }
         if (errors.length) {
             void vscode.window.showWarningMessage(errors[0]);
         }
+        this.warnSkippedAttachments(skipped);
         return added;
     }
 
@@ -1138,7 +1175,7 @@ export class ChatController implements vscode.Disposable {
             return;
         }
         const chat = await this.current();
-        await this.runPrompt(chat, { chatId: chat.id, chat, text: "/compact", attachments: [] }, true);
+        await this.runPrompt(chat, { chatId: chat.id, chat, text: "/compact", attachments: [] });
     }
 
     private async send(text: string): Promise<void> {
@@ -1147,7 +1184,7 @@ export class ChatController implements vscode.Disposable {
         if (!trimmed && !attachments.length) {
             return;
         }
-        if (this.loadingSession || this.deletingIds.size > 0) {
+        if ((this.loadingSession && (this.loadingSession.foreground || !this.busy)) || this.deletingIds.size > 0) {
             void vscode.window.showInformationMessage(this.deletingIds.size > 0 ? "正在删除历史对话，请稍后再试" : "正在加载历史对话，请稍后再试");
             return;
         }
@@ -1171,21 +1208,38 @@ export class ChatController implements vscode.Disposable {
         const outgoing: Outgoing = { chatId: chat.id, chat, text: trimmed, attachments };
         if (this.busy) {
             this.queue.push(outgoing);
-            this.addMessage(chat, userMessage(outgoing));
-            this.retitle(chat, outgoing);
+            this.showOutgoing(chat, outgoing);
             this.statusText = "已加入队列，当前回合结束后发送";
             this.pushStatus();
             return;
         }
-        await this.runPrompt(chat, outgoing, true);
+        await this.runPrompt(chat, outgoing);
     }
 
-    private async runPrompt(chat: ChatRecord, outgoing: Outgoing, display: boolean): Promise<void> {
+    private showOutgoing(chat: ChatRecord, outgoing: Outgoing): StoredMessage {
+        if (!outgoing.message) {
+            outgoing.message = userMessage(outgoing);
+            this.unconfirmedMessages.add(outgoing.message);
+            this.addMessage(chat, outgoing.message);
+            this.retitle(chat, outgoing);
+        }
+        return outgoing.message;
+    }
+
+    private async runPrompt(chat: ChatRecord, outgoing: Outgoing): Promise<void> {
         const promptBody = formatAttachedPrompt(outgoing.text, outgoing.attachments);
         chat.draft = false;
-        if (display) {
-            this.addMessage(chat, userMessage(outgoing));
-            this.retitle(chat, outgoing);
+        const message = this.showOutgoing(chat, outgoing);
+        // A queued bubble can precede the previous turn's reply on screen. Restore causal order.
+        if (chat.messages.at(-1) !== message) {
+            const index = chat.messages.indexOf(message);
+            if (index >= 0) {
+                chat.messages.splice(index, 1);
+                chat.messages.push(message);
+                if (this.active === chat) {
+                    this.postSnapshot();
+                }
+            }
         }
         this.clearCancelTimer();
         const turnToken = randomUUID();
@@ -1198,7 +1252,6 @@ export class ChatController implements vscode.Disposable {
         this.statusText = "正在生成";
         this.sessions = mergeSessionLists(this.sessions, chat, workspacePaths());
         this.pushStatus();
-        let consumedContext = false;
         try {
             const sessionStatus = await this.ensureSession(chat);
             if (this.turnToken !== turnToken || this.disposed) {
@@ -1208,7 +1261,7 @@ export class ChatController implements vscode.Disposable {
             if (chat.acpSessionId) {
                 this.rememberActiveSession(chat.acpSessionId);
             }
-            if (sessionStatus === "auth" || !chat.acpSessionId || !this.connection) {
+            if (sessionStatus === "auth" || !chat.acpSessionId || this.activeSessionId !== chat.acpSessionId || !this.connection) {
                 this.pendingPrompt = outgoing;
                 this.busy = false;
                 this.streamingChat = undefined;
@@ -1219,14 +1272,22 @@ export class ChatController implements vscode.Disposable {
             if (outgoing.attachments.some((item) => item.kind === "image") && !this.agentSupportsImage) {
                 throw new Error("当前连接的 Antigravity CLI 暂不支持发送图片");
             }
+            await this.checkUncertainContinuation(chat, turnToken);
+            if (this.turnToken !== turnToken || this.disposed || !this.connection) {
+                return;
+            }
             let prompt = promptBody;
-            if (chat.needsContext && chat.contextText) {
-                const requestBody = promptBody || (outgoing.attachments.some((item) => item.kind === "image") ? "请查看附带的图片。" : "");
-                prompt = `${chat.contextText}\n\n# 当前请求\n${requestBody}`;
-                chat.needsContext = false;
-                consumedContext = true;
+            if (chat.needsContext) {
+                const delivered = chat.messages.filter((item) => !item.imported && item.role !== "system" && !this.unconfirmedMessages.has(item));
+                const context = buildContinuation(chat.importedHistory?.title ?? "", delivered.map(toTranscript), undefined, chat.importedHistory);
+                if (context) {
+                    prompt = `${context}\n\n# 当前请求\n${promptBody || "请查看附带的图片。"}`;
+                }
             }
             const promptBlocks = buildPromptContentBlocks(prompt, outgoing.attachments);
+            const live: LivePrompt = { chat, sessionId: chat.acpSessionId, message, contextPrompt: prompt !== promptBody ? prompt : undefined };
+            this.livePrompt = live;
+            chat.needsContext = false;
             const result = await this.connection.request("session/prompt", {
                 sessionId: chat.acpSessionId,
                 prompt: promptBlocks,
@@ -1234,12 +1295,9 @@ export class ChatController implements vscode.Disposable {
             if (this.turnToken !== turnToken || this.disposed) {
                 return;
             }
-            const turnUsage = readPromptUsage(result);
-            if (turnUsage && this.recordedUsageTurnToken !== turnToken) {
-                this.recordedUsageTurnToken = turnToken;
-                this.recordTurnUsage(chat, turnUsage);
-            }
-            const stop = readStopReason(result);
+            this.unconfirmedMessages.delete(message);
+            live.finalUsage = readPromptUsage(result);
+            const stop = readStopReason(result) ?? live.stopReason;
             if (stop || this.protocolVersion < 2) {
                 this.finishTurn(stop || "end_turn");
             } else {
@@ -1248,17 +1306,22 @@ export class ChatController implements vscode.Disposable {
                 this.pushStatus();
             }
         } catch (error) {
-            if (consumedContext) {
-                chat.needsContext = true;
-            }
             if (this.turnToken !== turnToken || this.disposed) {
                 return;
             }
-            this.busy = false;
-            this.awaitingIdle = false;
-            this.streamingChat = undefined;
-            this.streamingChatId = undefined;
+            // A disconnect after stdin.write is ambiguous. Only rearm a continuation
+            // for the same session when we know the prompt was unsent or rejected up front.
+            const rejected = error instanceof RequestNotSentError || (error instanceof RpcError
+                && (isAuthError(error) || error.code === -32602 || error.code === -32601));
+            if (rejected && this.livePrompt?.contextPrompt && this.unconfirmedMessages.has(message)) {
+                chat.needsContext = true;
+            }
             if (isAuthError(error)) {
+                this.settleLivePrompt();
+                this.busy = false;
+                this.awaitingIdle = false;
+                this.streamingChat = undefined;
+                this.streamingChatId = undefined;
                 this.handleAuthFailure();
                 return;
             }
@@ -1268,7 +1331,47 @@ export class ChatController implements vscode.Disposable {
         }
     }
 
+    private async checkUncertainContinuation(chat: ChatRecord, turnToken: string): Promise<void> {
+        const pending = this.uncertainContinuations.get(chat);
+        if (!pending) {
+            return;
+        }
+        if (pending.sessionId !== chat.acpSessionId) {
+            this.uncertainContinuations.delete(chat);
+            return; // A replacement session will receive its own continuation.
+        }
+        try {
+            const replay = await this.loadSessionTranscript(pending.sessionId, chat, false);
+            if (!replay || this.turnToken !== turnToken || this.disposed || chat.acpSessionId !== pending.sessionId) {
+                return;
+            }
+            if (replay.chat.messages.some((item) => item.role === "user" && item.text === pending.contextPrompt)) {
+                this.unconfirmedMessages.delete(pending.message);
+            } else if (replay.chat.messages.length === 0) {
+                // This was the initial prompt for this session. A successful, empty replay
+                // means there is no persisted history to continue from.
+                chat.needsContext = true;
+            }
+        } catch (error) {
+            this.output.appendLine(`核对历史上下文送达状态失败：${withNetworkHint(error)}`);
+        }
+        this.uncertainContinuations.delete(chat);
+    }
+
+    private settleLivePrompt(): void {
+        const live = this.livePrompt;
+        this.livePrompt = undefined;
+        if (live?.contextPrompt && !live.chat.needsContext && this.unconfirmedMessages.has(live.message)) {
+            this.uncertainContinuations.set(live.chat, live);
+        }
+        const usage = live?.finalUsage ?? live?.updateUsage;
+        if (live && usage) {
+            this.recordTurnUsage(live.chat, usage);
+        }
+    }
+
     private finishTurn(stopReason: string): void {
+        this.settleLivePrompt();
         this.clearCancelTimer();
         const target = this.streamingChat ?? this.active;
         if (target) {
@@ -1302,7 +1405,7 @@ export class ChatController implements vscode.Disposable {
     private async resumeQueued(next: Outgoing): Promise<void> {
         const queued = next.chat ?? (this.active?.id === next.chatId ? this.active : undefined);
         if (queued) {
-            await this.runPrompt(queued, next, false);
+            await this.runPrompt(queued, next);
         }
     }
 
@@ -1839,7 +1942,6 @@ export class ChatController implements vscode.Disposable {
             }
         }
         const chat = await this.current();
-        chat.acpSessionId = undefined;
         this.activeSessionId = undefined;
         this.quota = { loading: false, groups: [] };
         await this.context.globalState.update(CACHED_QUOTA_KEY, undefined);
@@ -1850,7 +1952,7 @@ export class ChatController implements vscode.Disposable {
             this.pendingPrompt = undefined;
             const chatForPrompt = pending.chat ?? (this.active?.id === pending.chatId ? this.active : undefined);
             if (chatForPrompt) {
-                await this.runPrompt(chatForPrompt, pending, false);
+                await this.runPrompt(chatForPrompt, pending);
             }
         }
     }
@@ -1977,7 +2079,7 @@ export class ChatController implements vscode.Disposable {
             tokenStats: this.tokenCache.get(sessionId),
             messages: [],
         });
-        this.loadingSession = { sessionId, chat: target, token };
+        this.loadingSession = { sessionId, chat: target, token, foreground: showLoading };
         const prevStatus = this.status;
         if (showLoading) {
             this.historyLoading = true;
@@ -2179,12 +2281,28 @@ export class ChatController implements vscode.Disposable {
         };
         if (chat.acpSessionId) {
             try {
-                this.trackConnectionSession(connection, chat.acpSessionId);
-                const resumed = await runWithAuthRetry(() => connection.request("session/resume", {
-                    sessionId: chat.acpSessionId,
-                    cwd,
-                    mcpServers,
-                }, 30000));
+                const sessionId = chat.acpSessionId;
+                this.trackConnectionSession(connection, sessionId);
+                const resumed = await runWithAuthRetry(async () => {
+                    try {
+                        return await connection.request("session/resume", { sessionId, cwd, mcpServers }, 30000);
+                    } catch (error) {
+                        // AGY 1.5.21 uses a generic read error on resume. Its suggested
+                        // session/load distinguishes a missing session from a temporary issue.
+                        if (!(error instanceof RpcError) || !(error.code === -32601
+                            || (error.code === -32603 && error.message.includes("session/load")))) {
+                            throw error;
+                        }
+                        if (this.disposed || this.connection !== connection || !isCurrentTarget()) {
+                            throw createAbortError();
+                        }
+                        const replay = await this.loadSessionTranscript(sessionId, chat, false);
+                        if (!replay) {
+                            throw createAbortError();
+                        }
+                        return replay.meta;
+                    }
+                });
                 if (!isCurrentTarget()) {
                     return;
                 }
@@ -2208,13 +2326,14 @@ export class ChatController implements vscode.Disposable {
                 if (this.isSessionGone(chat.id) || this.isSessionGone(chat.acpSessionId)) {
                     return;
                 }
-                this.output.appendLine(`无法恢复会话，将新建：${error instanceof Error ? error.message : String(error)}`);
-                if (chat.messages.some((message) => message.role === "user" || message.role === "assistant")) {
-                    chat.needsContext = true;
-                    if (!chat.contextText) {
-                        chat.contextText = buildContinuation(chat.title, chat.messages.map(toTranscript));
-                    }
+                if (this.disposed || this.connection !== connection || !isCurrentTarget()) {
+                    return;
                 }
+                if (!canReplaceSession(error)) {
+                    throw error;
+                }
+                this.output.appendLine(`无法恢复会话，将新建：${error instanceof Error ? error.message : String(error)}`);
+                chat.needsContext = true;
                 chat.acpSessionId = undefined;
             }
         }
@@ -2368,6 +2487,11 @@ export class ChatController implements vscode.Disposable {
         }
         const update = asRecord(envelope.update ?? envelope);
         const kind = String(update.sessionUpdate ?? "");
+        const live = this.livePrompt;
+        const isLive = live && live.chat === chat && (!sessionId || sessionId === live.sessionId);
+        if (isLive && (kind === "user_message_chunk" || kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "tool_call" || kind === "tool_call_update")) {
+            this.unconfirmedMessages.delete(live.message);
+        }
         if (kind === "agent_message_chunk" || kind === "user_message_chunk") {
             if (kind === "user_message_chunk") {
                 return;
@@ -2436,15 +2560,19 @@ export class ChatController implements vscode.Disposable {
                 this.pushStatus();
             }
         }
-        const turnUsage = readPromptUsage(update);
-        if (turnUsage && this.turnToken && this.recordedUsageTurnToken !== this.turnToken) {
-            this.recordedUsageTurnToken = this.turnToken;
-            this.recordTurnUsage(chat, turnUsage);
-        }
-        const stop = readStopReason(update);
-        if (stop && this.awaitingIdle) {
-            this.awaitingIdle = false;
-            this.finishTurn(stop);
+        if (isLive) {
+            const usage = readPromptUsage(update);
+            if (usage) {
+                live.updateUsage = usage;
+                this.unconfirmedMessages.delete(live.message);
+            }
+            const stop = readStopReason(update);
+            if (stop) {
+                live.stopReason = stop;
+                if (this.awaitingIdle) {
+                    this.finishTurn(stop);
+                }
+            }
         }
     }
 
@@ -2642,6 +2770,7 @@ export class ChatController implements vscode.Disposable {
     }
 
     private detachConnection(finalizeStatus: "cancelled" | "failed" = "cancelled"): AcpConnection | undefined {
+        this.settleLivePrompt();
         this.clearCancelTimer();
         this.connectGeneration += 1;
         this.connectAbort?.abort();
@@ -3035,6 +3164,11 @@ export class ChatController implements vscode.Disposable {
         if (this.disposed) {
             return;
         }
+        const live = this.livePrompt;
+        if (live?.contextPrompt && !live.chat.needsContext && this.unconfirmedMessages.has(live.message)) {
+            message += "。历史上下文可能已送达，请在历史会话中核对进度后继续。";
+        }
+        this.settleLivePrompt();
         this.clearCancelTimer();
         this.loadingSession = undefined;
         this.historyLoading = false;

@@ -39,7 +39,7 @@ import { applyContextUsage, applyTurnUsage, ensureChatTokenStats } from "./chat/
 import { formatToolSummary, toDisplayPath } from "./chat/toolFormat";
 import type { ChatRecord } from "./chat/types";
 import { parseCreditsCommandOutput, parseUsageCommandOutput } from "./agent/quota";
-import { buildPromptContentBlocks, createImageAttachment, displayLineRange, formatAttachedPrompt, imageMimeFromPath } from "./chat/prompt";
+import { buildPromptContentBlocks, createImageAttachment, displayLineRange, fitsAttachmentTextBudget, formatAttachedPrompt, imageMimeFromPath, MAX_ATTACHMENT_TEXT_CHARS, MAX_IMAGE_BYTES } from "./chat/prompt";
 import { describeOutputDetail, normalizeOutputDetail, resolveDetailsDefaultOpen, shouldHideMessageForDetail } from "./chat/outputDetail";
 import { applyReplayUpdate, finalizeReplay } from "./chat/sessionReplay";
 import {
@@ -57,7 +57,7 @@ import {
 } from "./chat/store";
 import { assertReadOnlySql, discoverCursorConversations, loadCursorConversation } from "./cursor/discover";
 import { CursorScanner } from "./cursor/scanner";
-import { buildContinuation, cleanUserText, messagesFromComposer, parseTranscript, titleFrom } from "./cursor/parse";
+import { buildContinuation, captureContinuation, DEFAULT_CONTINUATION_BUDGET, cleanUserText, messagesFromComposer, parseTranscript, titleFrom } from "./cursor/parse";
 import { cursorProjectKey, pathsEqual } from "./cursor/paths";
 import { bypassesProxy, countDiffLines, normalizeProxy, resolveProxy } from "./util";
 
@@ -1358,4 +1358,48 @@ test("outputDetail settings normalize cleanly and control thought visibility and
     assert.equal(resolveDetailsDefaultOpen({ detail: "verbose", role: "thought", kind: "", status: "completed", hasDiffs: false, hasBody: true }), true);
     assert.equal(resolveDetailsDefaultOpen({ detail: "verbose", role: "tool", kind: "read", status: "completed", hasDiffs: false, hasBody: true }), true);
     assert.equal(resolveDetailsDefaultOpen({ detail: "verbose", role: "tool", kind: "read", status: "completed", hasDiffs: false, hasBody: false }), false);
+});
+
+
+test("file reads always advance beyond a partial oversized line and retain later lines", () => {
+    const large = "x".repeat(MAX_READ_CHARS * 2);
+    const single = readTextFileSlice(large);
+    assert.equal(single.truncated, true);
+    assert.equal(single.content.split("\n\n")[0].length, MAX_READ_CHARS);
+    assert.doesNotMatch(single.content, /line: /);
+    assert.match(single.content, /字符范围/);
+    const file = ["", large, "tail"].join("\n");
+    assert.match(readTextFileSlice(file).content, /line: 2,/);
+    assert.match(readTextFileSlice(file, 2).content, /line: 3,/);
+    assert.deepEqual(readTextFileSlice(file, 3), { content: "tail", truncated: false });
+    assert.deepEqual(readTextFileSlice("x".repeat(MAX_READ_CHARS)).truncated, false);
+});
+
+test("attachment budget includes serialized selection and path overhead, independently of ACP images", () => {
+    const item = { id: "1", fileName: "a.ts", relativePath: "a.ts", languageId: "ts", startLine: 1, endLine: 1, text: "x".repeat(20_000) };
+    const many = Array.from({ length: 8 }, (_, i) => ({ ...item, relativePath: `${i}.ts` }));
+    const image = createImageAttachment({ data: "YQ==", mimeType: "image/png" }, "img").attachment!;
+    assert.equal(fitsAttachmentTextBudget(many), false);
+    assert.equal(fitsAttachmentTextBudget([...many.slice(0, 2), image]), true);
+    const file = { ...item, kind: "file" as const, text: "", relativePath: "" };
+    file.relativePath = "p".repeat(MAX_ATTACHMENT_TEXT_CHARS - formatAttachedPrompt("", [file]).length);
+    assert.equal(formatAttachedPrompt("", [file]).length, MAX_ATTACHMENT_TEXT_CHARS);
+    assert.equal(fitsAttachmentTextBudget([file, image]), true);
+    assert.equal(fitsAttachmentTextBudget([file, { ...file, kind: "directory", relativePath: "dir" }]), false);
+});
+
+test("import seed and recent local history share a strict serialized budget", () => {
+    const seed = captureContinuation(Array.from({ length: 25 }, (_, i) => ({ role: "user" as const, text: `${i}:` + "甲".repeat(5200) })));
+    const text = buildContinuation("title".repeat(200), [{ role: "assistant", text: "most recent decision" }], DEFAULT_CONTINUATION_BUDGET, seed);
+    assert.ok(text.length <= DEFAULT_CONTINUATION_BUDGET);
+    assert.match(text, /24:甲/);
+    assert.match(text, /most recent decision$/);
+    assert.doesNotMatch(text, /## 用户\n0:/);
+    assert.equal(buildContinuation("empty", []), "");
+});
+
+test("image attachment size is checked from the bytes carried on the wire", () => {
+    const data = "A".repeat(Math.ceil((MAX_IMAGE_BYTES + 1) / 3) * 4);
+    const result = createImageAttachment({ data, mimeType: "image/png", sizeBytes: 1 }, "oversize");
+    assert.match(result.error ?? "", /不能超过/);
 });

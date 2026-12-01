@@ -40,31 +40,36 @@ export function readTextFileSlice(
         return { content: "", truncated: false };
     }
     const effectiveLimit = Math.min(requestedLimit, MAX_READ_LINE_LIMIT);
-    const slicedLines = lines.slice(start, start + effectiveLimit);
-    let endLine = start + slicedLines.length;
-    const linesTruncated = endLine < totalLines;
-    let body = slicedLines.join("\n");
-    let charsTruncated = false;
-
-    if (body.length > MAX_READ_CHARS) {
-        let slice = body.slice(0, MAX_READ_CHARS);
-        const lastBreak = slice.lastIndexOf("\n");
-        if (lastBreak > 0 && slicedLines.length > 1) {
-            slice = slice.slice(0, lastBreak);
-            endLine = start + slice.split("\n").length;
+    const window = lines.slice(start, start + effectiveLimit);
+    const returned: string[] = [];
+    let length = 0;
+    let partialLine = false;
+    for (const line of window) {
+        const nextLength = length + (returned.length ? 1 : 0) + line.length;
+        if (nextLength > MAX_READ_CHARS) {
+            if (!returned.length) {
+                returned.push(line.slice(0, MAX_READ_CHARS));
+                partialLine = true;
+            }
+            break;
         }
-        body = slice;
-        charsTruncated = true;
+        returned.push(line);
+        length = nextLength;
     }
-
-    if (!linesTruncated && !charsTruncated) {
+    const body = returned.join("\n");
+    const endLine = start + returned.length;
+    if (!partialLine && endLine === totalLines) {
         return { content: body, truncated: false };
     }
-
-    const nextLine = Math.min(totalLines, endLine + 1);
-    const reason = charsTruncated ? "单次读取字符上限" : "单次读取行数上限";
-    const notice = `\n\n[... 已按${reason}截断：当前返回第 ${start + 1}–${endLine} 行（共 ${totalLines} 行）；如需继续请传入 line: ${nextLine}, limit: ${DEFAULT_READ_LINE_LIMIT}]`;
-    return { content: `${body}${notice}`, truncated: true };
+    const reason = partialLine || returned.length < window.length ? "单次读取字符上限" : "单次读取行数上限";
+    const details = [`当前返回第 ${start + 1}–${endLine} 行（共 ${totalLines} 行）`];
+    if (partialLine) {
+        details.push(`第 ${endLine} 行仅返回前 ${MAX_READ_CHARS} 个字符。此工具按行取页，读取该行其余内容请按字符范围提取`);
+    }
+    if (endLine < totalLines) {
+        details.push(`读取后续行请传入 line: ${endLine + 1}, limit: ${DEFAULT_READ_LINE_LIMIT}`);
+    }
+    return { content: `${body}\n\n[... 已按${reason}截断，${details.join("。")}]`, truncated: true };
 }
 
 /** Normalizes terminal output byte limit to a bounded default that protects model context. */

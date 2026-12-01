@@ -1,3 +1,4 @@
+import type { ContinuationHistory } from "../chat/types";
 import { asRecord, clip } from "../util";
 
 export interface TranscriptMessage {
@@ -114,35 +115,55 @@ export function messagesFromComposer(data: unknown, bubbles: ReadonlyMap<string,
 
 export const DEFAULT_CONTINUATION_BUDGET = 40_000;
 
-export function buildContinuation(title: string, messages: readonly TranscriptMessage[], budget = DEFAULT_CONTINUATION_BUDGET): string {
+/** Keeps a bounded suffix for an import, including messages outside the visible UI window. */
+export function captureContinuation(
+    messages: readonly TranscriptMessage[], budget = DEFAULT_CONTINUATION_BUDGET, earlier?: ContinuationHistory,
+): ContinuationHistory {
     const blocks: string[] = [];
-    let used = 0;
-    let included = 0;
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
+    let remaining = budget;
+    let omitted = earlier?.omitted ?? 0;
+    let full = false;
+    const take = (block: string): void => {
+        if (full || remaining <= 0 || (blocks.length > 0 && block.length > remaining)) {
+            full = true;
+            omitted++;
+            return;
+        }
+        blocks.push(block.slice(0, remaining));
+        remaining -= block.length + 2; // paragraph separator
+    };
+    for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index];
         if (message.role === "thought" || !message.text.trim()) {
             continue;
         }
-        const heading = message.role === "tool" && message.title ? `工具 ${message.title}` : roleLabel(message.role);
-        const limit = message.role === "tool" ? 800 : 6000;
-        const block = `## ${heading}\n${clip(message.text.trim(), limit)}`;
-        if (blocks.length && used + block.length > budget) {
-            break;
+        if (full) {
+            omitted++;
+            continue;
         }
-        blocks.push(block);
-        used += block.length;
-        included += 1;
+        const heading = message.role === "tool" && message.title ? `工具 ${clip(message.title, 100)}` : roleLabel(message.role);
+        take(`## ${heading}\n${clip(message.text.trim(), message.role === "tool" ? 800 : 6000)}`);
     }
-    blocks.reverse();
-    const eligibleCount = messages.filter((item) => item.role !== "thought" && item.text.trim()).length;
-    const omitted = Math.max(eligibleCount - included, 0);
-    const head = [
-        `以下是从 Cursor 导入的既有对话，标题为「${title || "未命名对话"}」。请把这些内容当作已经发生的上下文，在此基础上继续，不要重复已经完成的工作。`,
-    ];
-    if (omitted > 0) {
-        head.push(`（较早的 ${omitted} 条消息已省略）`);
+    if (earlier) {
+        for (let index = earlier.blocks.length - 1; index >= 0; index--) {
+            take(earlier.blocks[index]);
+        }
     }
-    return `${head.join("\n")}\n\n${blocks.join("\n\n")}`;
+    return { blocks: blocks.reverse(), omitted };
+}
+
+export function buildContinuation(
+    title: string, messages: readonly TranscriptMessage[], budget = DEFAULT_CONTINUATION_BUDGET, imported?: ContinuationHistory,
+): string {
+    const label = title ? `「${clip(title, 100)}」` : "";
+    const source = imported ? `从 Cursor 导入的对话${label}及后续进展` : "此前的对话";
+    const header = `以下是${source}，请在已有进展上继续。\n\n`;
+    const omittedLabel = (count: number): string => `（较早的 ${count} 条消息已省略）\n\n`;
+    const maxCount = messages.length + (imported?.omitted ?? 0) + (imported?.blocks.length ?? 0);
+    const history = captureContinuation(messages, budget - header.length - omittedLabel(maxCount).length, imported);
+    return history.blocks.length
+        ? header + (history.omitted ? omittedLabel(history.omitted) : "") + history.blocks.join("\n\n")
+        : "";
 }
 
 function messagesFromTranscriptRecord(value: unknown): TranscriptMessage[] {
