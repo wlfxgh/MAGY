@@ -4,23 +4,28 @@ import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import * as vscode from "vscode";
 import { AcpConnection, RpcError, RequestNotSentError, canReplaceSession, isAuthError } from "../acp/connection";
-import { contentText, flattenOptions, readAntigravityTier, readAuthMethods, readPromptCapabilities, readPromptUsage, readStopReason } from "../acp/content";
+import { contentText, extractDiffs, flattenOptions, readAntigravityTier, readAuthMethods, readPromptCapabilities, readPromptUsage, readStopReason } from "../acp/content";
 import { buildElicitationResponse, parseElicitationRequest } from "../acp/elicitation";
 import { ClientTools } from "../acp/tools";
 import { loadWorkspaceAcpMcpServers } from "../agent/extensions";
 import { fetchCreditsQuota, fetchUsageQuota } from "../agent/quota";
 import { AgyRuntime, createAbortError, isAbortError, type RuntimeInfo } from "../agent/runtime";
-import { buildContinuation, captureContinuation, titleFrom } from "../cursor/parse";
+import { captureContinuation, titleFrom } from "../cursor/parse";
 import { agentEnv, normalizeFontSize, normalizeOutputDetail, readSettings, workspaceCwd, workspacePaths, type AgySettings } from "../settings";
 import { asRecord, clip, errorMessage, normalizeProxy, redactProxy, resolveProxy, withNetworkHint } from "../util";
-import { CursorBridge, fromTranscript, toTranscript } from "./cursorBridge";
+import { CursorBridge, fromTranscript } from "./cursorBridge";
 import { formatChatAsJson, formatChatAsMarkdown, sanitizeExportFileName } from "./export";
 import { ExtensionBridge } from "./extensionHandlers";
 import { openChatLink, openWorkspaceFile, resolveLocalEntryUri, revealWorkspacePath } from "./fileLinks";
 import { CACHED_QUOTA_KEY, loadCachedQuota, saveCachedQuota } from "./quotaCache";
-import { buildPromptContentBlocks, createImageAttachment, displayLineRange, fitsAttachmentTextBudget, formatAttachedPrompt, imageMimeFromPath, MAX_ATTACHMENT_TEXT_CHARS, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES } from "./prompt";
+import { createImageAttachment, displayLineRange, fitsAttachmentTextBudget, imageMimeFromPath, MAX_ATTACHMENT_TEXT_CHARS, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_BYTES } from "./prompt";
 import { applyReplayUpdate, applyToolUpdate, finalizeReplay, finalizeThoughts } from "./sessionReplay";
 import { blankMessage, createDraftChat, deleteAgyConversation, isCwdInWorkspace, isFileLockedError, isSafeSessionId, mergeSessionLists, normalizeSessionCwd, parseAcpSessionList, sanitizeStaleChatRecord, summarizeDeleteError, TokenStatsCache } from "./store";
+import { sameFile } from "./fileSnapshots";
+import { buildHandoff, MAX_HANDOFF_CHARS } from "./handoff";
+import { preparePrompt } from "./preparePrompt";
+import { TurnJournal, TurnRecorder, turnView } from "./turnJournal";
+import { TurnReview } from "./turnReview";
 import { applyContextUsage, applyTurnUsage } from "./tokenStats";
 import type { AuthMethodView, ChatMeta, ChatRecord, CodeAttachment, CommandView, ConfigOptionView, ElicitationAction, ElicitationView, HostMessage, ImageAttachmentInput, LinkStatus, McpServerInput, ModeView, PermissionView, QuotaStateView, SkillInput, StoredMessage, TokenUsage, ViewState } from "./types";
 import { formatTokenCount, formatUsage, renderChatHtml, stopLabel, withBuiltinCommands } from "./viewHtml";
@@ -52,6 +57,7 @@ interface LivePrompt {
     sessionId: string;
     chat: ChatRecord;
     message: StoredMessage;
+    recorder: TurnRecorder;
     contextPrompt?: string;
     updateUsage?: TokenUsage;
     finalUsage?: TokenUsage;
@@ -71,6 +77,8 @@ export class ChatController implements vscode.Disposable {
     private settings: AgySettings;
     private connection: AcpConnection | undefined;
     private readonly tools: ClientTools;
+    private readonly journal: TurnJournal;
+    private readonly review = new TurnReview();
     private readonly tokenCache: TokenStatsCache;
     private sessions: ChatMeta[] = [];
     private active: ChatRecord | undefined;
@@ -135,6 +143,7 @@ export class ChatController implements vscode.Disposable {
     ) {
         this.settings = readSettings();
         this.tokenCache = new TokenStatsCache(this.context.globalState);
+        this.journal = new TurnJournal(this.context.workspaceState, (err) => this.output.appendLine(`保存回合记录失败：${errorMessage(err)}`));
         this.quota = loadCachedQuota(this.context.globalState);
         this.extensionBridge = new ExtensionBridge(
             () => this.disposed,
@@ -215,14 +224,14 @@ export class ChatController implements vscode.Disposable {
         }
     }
 
-    async newChat(): Promise<void> {
+    async newChat(seed?: { title: string; text: string }): Promise<void> {
         if (this.busy) {
             void vscode.window.showWarningMessage("当前正在生成，请先停止后再新建对话");
             return;
         }
         this.clearPendingDeltas();
         this.latestSelectToken = randomUUID();
-        if (this.active && !this.active.messages.length && !this.active.imported) {
+        if (!seed && this.active && !this.active.messages.length && !this.active.imported) {
             this.active.updatedAt = Date.now();
             if (this.status === "ready") {
                 this.statusText = this.readyLabel();
@@ -232,6 +241,13 @@ export class ChatController implements vscode.Disposable {
             return;
         }
         const chat = createDraftChat({ cwd: workspaceCwd() });
+        if (seed) {
+            chat.needsContext = true;
+            chat.importedHistory = { source: "handoff", title: seed.title, omitted: 0, blocks: [seed.text] };
+            chat.messages.push(blankMessage("system", `已带入「${seed.title}」的交接摘要。输入下一步任务后，摘要将随首次请求发送。`));
+            this.draft = [];
+            this.pendingPrompt = undefined;
+        }
         this.active = chat;
         this.activeSessionId = undefined;
         this.rememberActiveSession(undefined);
@@ -637,6 +653,7 @@ export class ChatController implements vscode.Disposable {
         this.pendingPrompt = undefined;
         this.queue.length = 0;
         this.turnToken = randomUUID();
+        this.review.dispose();
         this.cursorBridge.dispose();
         this.stopProcess("cancelled");
     }
@@ -655,6 +672,42 @@ export class ChatController implements vscode.Disposable {
                     return;
                 case "send":
                     await this.send(String(record.text ?? ""));
+                    return;
+                case "previewPrompt": {
+                    const chat = this.active;
+                    const conditional = chat && (this.uncertainContinuations.has(chat) || (chat.acpSessionId &&
+                        (!this.connection || !this.initialized || this.status === "auth" || this.activeSessionId !== chat.acpSessionId)));
+                    const mode = conditional ? "conditional" : chat?.needsContext ? "attached" : "none";
+                    const text = String(record.text ?? "");
+                    const { preview } = preparePrompt(chat, text, this.draft, mode, (item) => !this.unconfirmedMessages.has(item));
+                    preview.queued = this.busy;
+                    preview.localCommand = !this.draft.length && /^\/(usage|quota|mcp|skills?)$/i.test(text.trim());
+                    this.post({ type: "promptPreview", requestId: Number(record.requestId), preview });
+                    return;
+                }
+                case "makeHandoff": {
+                    const chat = this.active;
+                    if (chat?.messages.length) {
+                        this.post({ type: "handoffDraft", chatId: chat.id, text: buildHandoff(chat, (item) => !this.unconfirmedMessages.has(item)) });
+                    }
+                    return;
+                }
+                case "continueHandoff":
+                case "saveHandoff": {
+                    const text = String(record.text ?? "");
+                    if (!text.trim() || text.length > MAX_HANDOFF_CHARS || !this.active || this.active.id !== record.chatId) { return; }
+                    if (record.type === "saveHandoff") {
+                        await this.saveHandoff(this.active.title, text).catch((err) => vscode.window.showErrorMessage(errorMessage(err)));
+                    } else if (!this.busy && !this.loadingSession) {
+                        await this.newChat({ title: this.active.title, text });
+                        this.post({ type: "handoffStarted" });
+                    }
+                    return;
+                }
+                case "viewTurnFile":
+                case "undoTurnFile":
+                    await this.reviewTurnFile(String(record.turnId), String(record.fileId), record.type === "undoTurnFile")
+                        .catch((err) => vscode.window.showErrorMessage(errorMessage(err)));
                     return;
                 case "compactChat":
                     await this.compactChat();
@@ -1170,6 +1223,41 @@ export class ChatController implements vscode.Disposable {
         return resolved;
     }
 
+    private async saveHandoff(title: string, text: string): Promise<void> {
+        const target = await vscode.window.showSaveDialog({ title: "保存交接摘要", filters: { Markdown: ["md"] },
+            defaultUri: vscode.Uri.file(path.join(workspaceCwd(), `${sanitizeExportFileName(title)}-交接.md`)) });
+        if (!target) { return; }
+        if (vscode.workspace.textDocuments.some((doc) => doc.isDirty && (doc.uri.toString() === target.toString()
+            || (target.scheme === "file" && doc.uri.scheme === "file" && sameFile(doc.uri.fsPath, target.fsPath))))) {
+            void vscode.window.showWarningMessage("目标文件有未保存的编辑，请先保存或选择另一个文件。");
+            return;
+        }
+        await vscode.workspace.fs.writeFile(target, Buffer.from(text, "utf8"));
+        void vscode.window.showInformationMessage(`已保存交接摘要至 ${target.fsPath}`);
+    }
+
+    private async reviewTurnFile(turnId: string, fileId: string, undo: boolean): Promise<void> {
+        const chat = this.active;
+        const turn = chat?.acpSessionId && this.journal.get(chat.acpSessionId, turnId);
+        const file = turn && turn.files.find((item) => item.id === fileId);
+        if (!chat || !turn || !file) {
+            void vscode.window.showInformationMessage("该回合的本地记录已过期，可在原工具卡片中查看 AGY 报告。");
+            return;
+        }
+        if (!undo) { await this.review.show(file); return; }
+        const available = () => !!(this.active === chat && !this.busy && !this.loadingSession && vscode.workspace.isTrusted
+            && chat.acpSessionId && this.journal.get(chat.acpSessionId, turnId) === turn);
+        if (!available()) {
+            void vscode.window.showInformationMessage("请在受信任的工作区中等待当前回合结束后撤销。");
+            return;
+        }
+        if (await this.review.undo(file, workspacePaths, available)) {
+            this.journal.put(turn);
+            const message = chat.messages.find((item) => item.turn?.id === turnId);
+            if (message) { message.turn = turnView(turn); this.queueDelta(chat, message); }
+        }
+    }
+
     async compactChat(): Promise<void> {
         if (this.busy || this.loadingSession) {
             return;
@@ -1227,7 +1315,6 @@ export class ChatController implements vscode.Disposable {
     }
 
     private async runPrompt(chat: ChatRecord, outgoing: Outgoing): Promise<void> {
-        const promptBody = formatAttachedPrompt(outgoing.text, outgoing.attachments);
         chat.draft = false;
         const message = this.showOutgoing(chat, outgoing);
         // A queued bubble can precede the previous turn's reply on screen. Restore causal order.
@@ -1276,21 +1363,16 @@ export class ChatController implements vscode.Disposable {
             if (this.turnToken !== turnToken || this.disposed || !this.connection) {
                 return;
             }
-            let prompt = promptBody;
-            if (chat.needsContext) {
-                const delivered = chat.messages.filter((item) => !item.imported && item.role !== "system" && !this.unconfirmedMessages.has(item));
-                const context = buildContinuation(chat.importedHistory?.title ?? "", delivered.map(toTranscript), undefined, chat.importedHistory);
-                if (context) {
-                    prompt = `${context}\n\n# 当前请求\n${promptBody || "请查看附带的图片。"}`;
-                }
-            }
-            const promptBlocks = buildPromptContentBlocks(prompt, outgoing.attachments);
-            const live: LivePrompt = { chat, sessionId: chat.acpSessionId, message, contextPrompt: prompt !== promptBody ? prompt : undefined };
+            const prepared = preparePrompt(chat, outgoing.text, outgoing.attachments, chat.needsContext ? "attached" : "none",
+                (item) => !this.unconfirmedMessages.has(item));
+            const live: LivePrompt = { chat, sessionId: chat.acpSessionId, message,
+                recorder: new TurnRecorder(prepared.full, outgoing.attachments, workspacePaths(), chat.cwd ?? workspaceCwd()),
+                contextPrompt: prepared.preview.history ? prepared.full : undefined };
             this.livePrompt = live;
             chat.needsContext = false;
             const result = await this.connection.request("session/prompt", {
                 sessionId: chat.acpSessionId,
-                prompt: promptBlocks,
+                prompt: prepared.blocks,
             });
             if (this.turnToken !== turnToken || this.disposed) {
                 return;
@@ -1365,6 +1447,13 @@ export class ChatController implements vscode.Disposable {
             this.uncertainContinuations.set(live.chat, live);
         }
         const usage = live?.finalUsage ?? live?.updateUsage;
+        if (live && (!this.unconfirmedMessages.has(live.message) || live.recorder.lastReply || usage || live.recorder.hasActivity)) {
+            const turn = live.recorder.finish(live.sessionId, usage);
+            this.journal.put(turn);
+            const anchor = live.recorder.lastReply ?? live.message;
+            anchor.turn = turnView(turn);
+            this.queueDelta(live.chat, anchor);
+        }
         if (live && usage) {
             this.recordTurnUsage(live.chat, usage);
         }
@@ -1639,6 +1728,7 @@ export class ChatController implements vscode.Disposable {
         }
         this.deletedIds.add(sessionId);
         this.tokenCache.delete(sessionId);
+        this.journal.delete(sessionId);
         for (let index = this.queue.length - 1; index >= 0; index -= 1) {
             if (this.queue[index].chatId === sessionId || this.queue[index].chat?.acpSessionId === sessionId) {
                 this.queue.splice(index, 1);
@@ -2098,6 +2188,7 @@ export class ChatController implements vscode.Disposable {
                 return undefined;
             }
             finalizeReplay(target);
+            this.journal.attachReplay(target);
             if (meta?.title && meta.title !== "未命名对话" && meta.title !== "新对话") {
                 target.title = meta.title;
             }
@@ -2390,7 +2481,10 @@ export class ChatController implements vscode.Disposable {
         if (method === "elicitation/create") {
             return this.askElicitation(params);
         }
-        return this.tools.handle(method, params);
+        const live = this.livePrompt;
+        const session = asRecord(params).sessionId;
+        const recorder = live && !this.loadingSession && (!session || session === live.sessionId) ? live.recorder : undefined;
+        return this.tools.handle(method, params, recorder);
     }
 
     private askElicitation(params: unknown): Promise<unknown> {
@@ -2503,6 +2597,7 @@ export class ChatController implements vscode.Disposable {
             this.finalizeActiveThoughts(chat);
             const messageId = typeof update.messageId === "string" ? update.messageId : this.turnToken;
             this.appendText(chat, `assistant:${messageId}`, "assistant", chunk);
+            if (isLive) { live.recorder.answer(chunk, chat.messages.at(-1)!); }
         } else if (kind === "agent_thought_chunk") {
             const chunk = contentText(update.content);
             if (!chunk) {
@@ -2514,7 +2609,22 @@ export class ChatController implements vscode.Disposable {
             if (kind === "tool_call") {
                 this.finalizeActiveThoughts(chat);
             }
-            this.upsertTool(chat, update, kind === "tool_call");
+            const tool = this.upsertTool(chat, update, kind === "tool_call");
+            if (isLive) {
+                live.recorder.tool(tool.id);
+                if (tool.kind === "read" && tool.filePath) {
+                    const input = asRecord(update.rawInput ?? update.args);
+                    const first = Number(input.StartLine ?? input.startLine ?? input.line ?? tool.line);
+                    const last = Number(input.EndLine ?? input.endLine ?? (input.limit ? first + Number(input.limit) - 1 : undefined));
+                    live.recorder.agentRead(tool.id, String(input.Path ?? input.path ?? tool.filePath),
+                        Number.isSafeInteger(first) && first > 0 ? first : undefined,
+                        Number.isSafeInteger(last) && last >= first ? last : undefined);
+                }
+                for (const diff of extractDiffs(update.content)) { live.recorder.report(diff.path, diff); }
+                if (!tool.diffs?.length && tool.filePath && tool.kind === "edit" && tool.status === "completed") {
+                    live.recorder.report(tool.filePath);
+                }
+            }
         } else if (kind === "plan") {
             this.finalizeActiveThoughts(chat);
             const entries = Array.isArray(update.entries) ? update.entries : [];
@@ -2717,10 +2827,11 @@ export class ChatController implements vscode.Disposable {
         }
     }
 
-    private upsertTool(chat: ChatRecord, update: Record<string, unknown>, fresh: boolean): void {
+    private upsertTool(chat: ChatRecord, update: Record<string, unknown>, fresh: boolean): StoredMessage {
         const message = applyToolUpdate(chat, update, fresh, workspacePaths(), false);
         chat.updatedAt = Date.now();
         this.queueDelta(chat, message);
+        return message;
     }
 
     private upsertMessage(chat: ChatRecord, message: StoredMessage): void {

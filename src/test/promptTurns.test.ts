@@ -1,10 +1,16 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import { TurnReview } from "../chat/turnReview";
+import type { TurnFile } from "../chat/turnJournal";
+import * as path from "node:path";
 import * as assert from "node:assert/strict";
 import * as vscode from "vscode";
 import { AcpConnection, RequestNotSentError, RpcError } from "../acp/connection";
 import { AgyRuntime } from "../agent/runtime";
 import { ChatController } from "../chat/controller";
 import { blankMessage, createDraftChat } from "../chat/store";
-import type { ChatRecord } from "../chat/types";
+import { workspaceCwd } from "../settings";
+import type { ChatRecord, HostMessage } from "../chat/types";
 import type { PromptContentBlock } from "../chat/prompt";
 import { captureContinuation, DEFAULT_CONTINUATION_BUDGET } from "../cursor/parse";
 
@@ -18,6 +24,9 @@ function setup(chat: ChatRecord) {
         output, new AgyRuntime(() => undefined));
     const prompts: string[] = [];
     const methods: string[] = [];
+    const posted: HostMessage[] = [];
+    const blocks: PromptContentBlock[][] = [];
+    controller["post"] = (msg) => { posted.push(msg); };
     const hooks = {
         resume: async (): Promise<unknown> => ({}),
         load: async (): Promise<unknown> => ({}),
@@ -35,6 +44,7 @@ function setup(chat: ChatRecord) {
                     case "session/resume": return hooks.resume();
                     case "session/load": return hooks.load();
                     case "session/prompt":
+                        blocks.push(params.prompt ?? []);
                         prompts.push(params.prompt?.find((block) => block.type === "text")?.text ?? "");
                         return hooks.prompt();
                     default: throw new Error(`Unexpected ACP method ${method}`);
@@ -42,7 +52,7 @@ function setup(chat: ChatRecord) {
             },
         } as unknown as AcpConnection,
     });
-    return { controller, prompts, methods, hooks,
+    return { controller, prompts, methods, hooks, posted, blocks,
         send: (text: string) => controller["onMessage"]({ type: "send", text }),
         update: (sessionUpdate: string, fields = {}) => controller["onUpdate"]({ sessionId: chat.acpSessionId, update: { sessionUpdate, ...fields } }),
     };
@@ -92,6 +102,8 @@ suite("MAGY prompt delivery", () => {
         assert.equal(h.prompts[0].split(request).length - 1, 1);
         assert.doesNotMatch(h.prompts[0], /QUEUED_INSTRUCTION/);
         assert.deepEqual(h.prompts.slice(1), ["QUEUED_INSTRUCTION"]);
+        assert.ok(chat.messages.find((m) => m.text === "first-answer")?.turn);
+        assert.equal(chat.messages.find((m) => m.text === request)?.turn, undefined);
         assert.deepEqual(chat.messages.map((item) => item.text), ["delivered-history", request, "first-answer", "QUEUED_INSTRUCTION"]);
     });
 
@@ -212,5 +224,114 @@ suite("MAGY prompt delivery", () => {
         assert.equal(chat.tokenStats?.turns, 2);
         assert.equal(chat.tokenStats?.lastTurn?.totalTokens, 120);
         assert.equal(chat.tokenStats?.total.totalTokens, 620);
+        assert.deepEqual(chat.messages.map((message) => message.turn?.usage?.totalTokens), [500, 120]);
+    });
+
+    test("preview matches the submitted import, preserves image blocks and removes a path before send", async () => {
+        const chat = createDraftChat({ acpSessionId: "preview", needsContext: true, importedHistory: { blocks: ["import seed"], omitted: 0 } });
+        const h = fixture(chat);
+        const base = { fileName: "a.ts", relativePath: "a.ts", languageId: "ts", startLine: 0, endLine: 0, text: "" };
+        controller["draft"] = [{ ...base, id: "dir", kind: "directory", relativePath: "src" }, { ...base, id: "file", kind: "file" },
+            { ...base, id: "sel", kind: "selection", text: "const a = 1;", startLine: 2, endLine: 2 },
+            { ...base, id: "img", kind: "image", imageData: "YQ==", mimeType: "image/png" }];
+        const preview = async () => {
+            await controller["onMessage"]({ type: "previewPrompt", text: "  check ", requestId: 8 });
+            const message = h.posted.at(-1);
+            assert.ok(message?.type === "promptPreview");
+            return message.preview;
+        };
+        assert.deepEqual((await preview()).attachments.map((item) => item.kind), ["directory", "file", "selection", "image"]);
+        await controller["onMessage"]({ type: "removeAttachment", id: "dir" });
+        const p = await preview();
+        assert.equal(p.historyMode, "attached");
+        assert.equal(h.methods.length, 0);
+        await h.send("  check ");
+        assert.equal(h.prompts[0], `${p.history}\n\n# 当前请求\n${p.body}`);
+        assert.doesNotMatch(h.prompts[0], /目录路径/);
+        assert.deepEqual(h.blocks[0][1], { type: "image", mimeType: "image/png", data: "YQ==" });
+    });
+
+    test("preview discloses conditional replacement history and a successful resume sends only the request", async () => {
+        const h = fixture(createDraftChat({ acpSessionId: "resume", messages: [blankMessage("assistant", "history")] }));
+        controller["activeSessionId"] = undefined;
+        await controller["onMessage"]({ type: "previewPrompt", text: "new", requestId: 1 });
+        const response = h.posted.at(-1);
+        assert.ok(response?.type === "promptPreview" && response.preview.historyMode === "conditional");
+        await h.send("new");
+        assert.deepEqual(h.prompts, ["new"]);
+    });
+
+    test("edited handoff seeds exactly one prompt in the current workspace and excludes the old transcript and attachments", async () => {
+        const source = createDraftChat({ acpSessionId: "origin", title: "source", cwd: path.join(workspaceCwd(), "other"),
+            messages: [blankMessage("user", "old private transcript")] });
+        const h = fixture(source);
+        controller["focus"] = async () => undefined;
+        await controller["onMessage"]({ type: "makeHandoff" });
+        assert.equal(h.posted.at(-1)?.type, "handoffDraft");
+        controller["draft"] = [{ id: "old-file", kind: "file", fileName: "old", relativePath: "old-file", languageId: "", text: "", startLine: 0, endLine: 0 }];
+        await controller["onMessage"]({ type: "continueHandoff", chatId: source.id, text: "Edited by user\n保留这句话。" });
+        assert.equal(controller["active"]?.cwd, workspaceCwd());
+        assert.notEqual(controller["active"], source);
+        assert.equal(h.prompts.length, 0);
+        await h.send("first");
+        await h.send("next");
+        assert.match(h.prompts[0], /Edited by user\n保留这句话。/);
+        assert.doesNotMatch(h.prompts[0], /old private transcript|old-file|Cursor/);
+        assert.equal(h.prompts[1], "next");
+        assert.equal(source.messages.length, 1);
+    });
+
+    test("turn tracks unique tool IDs, native read requests and viewer-only edit reports on the corresponding reply", async () => {
+        const chat = createDraftChat({ acpSessionId: "tools" });
+        const h = fixture(chat);
+        h.hooks.prompt = async () => {
+            h.update("tool_call", { toolCallId: "r", kind: "read", rawInput: { Path: "a.ts", StartLine: 2, EndLine: 4 } });
+            h.update("tool_call_update", { toolCallId: "r", status: "completed" });
+            h.update("tool_call", { toolCallId: "w", kind: "edit", content: [{ type: "diff", path: "a.ts", oldText: "x", newText: "y" }] });
+            h.update("agent_message_chunk", { content: { type: "text", text: "done" } });
+            return { ...end, usage: { totalTokens: 88 } };
+        };
+        await h.send("go");
+        const turn = chat.messages.at(-1)?.turn;
+        assert.ok(turn);
+        assert.equal(turn.toolCalls, 2);
+        assert.equal(turn.usage?.totalTokens, 88);
+        assert.deepEqual(turn.agentReads.map((r) => [r.first, r.last]), [[2, 4]]);
+        assert.deepEqual(turn.files.map((f) => [f.hasDiff, f.canUndo]), [[true, false]]);
+        h.hooks.load = async () => {
+            h.update("user_message_chunk", { content: { type: "text", text: "go" } });
+            h.update("agent_message_chunk", { content: { type: "text", text: "done" } });
+            return {};
+        };
+        const replay = await controller["loadSessionTranscript"]("tools", chat);
+        assert.deepEqual(replay?.chat.messages.at(-1)?.turn, turn);
+    });
+
+    test("undo preserves a dirty VS Code document and rechecks disk after confirmation", async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-review-"));
+        const file: TurnFile = { id: "f", path: path.join(root, "a.ts"), label: "a.ts", snapshot: { before: "before", after: "after" } };
+        fs.writeFileSync(file.path, "after");
+        const questions: string[] = [];
+        const review = new TurnReview(async (_message, action) => {
+            questions.push(action);
+            if (action === "撤销此文件") { fs.writeFileSync(file.path, "concurrent disk edit"); return action; }
+            return undefined;
+        });
+        try {
+            const editor = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file.path));
+            assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "unsaved ")));
+            assert.equal(await review.undo(file, () => [root], () => true), false);
+            assert.equal(editor.document.getText(), "unsaved after");
+            assert.equal(fs.readFileSync(file.path, "utf8"), "after");
+            assert.deepEqual(questions, ["比较当前内容"]);
+            await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+            assert.equal(await review.undo(file, () => [root], () => true), false);
+            assert.equal(fs.readFileSync(file.path, "utf8"), "concurrent disk edit");
+            assert.deepEqual(questions, ["比较当前内容", "撤销此文件", "比较当前内容"]);
+        } finally {
+            review.dispose();
+            fs.unlinkSync(file.path);
+            fs.rmdirSync(root);
+        }
     });
 });

@@ -153,10 +153,10 @@ export function captureContinuation(
 }
 
 export function buildContinuation(
-    title: string, messages: readonly TranscriptMessage[], budget = DEFAULT_CONTINUATION_BUDGET, imported?: ContinuationHistory,
+    title: string, messages: readonly TranscriptMessage[], budget = DEFAULT_CONTINUATION_BUDGET, imported?: ContinuationHistory & { source?: "handoff" },
 ): string {
     const label = title ? `「${clip(title, 100)}」` : "";
-    const source = imported ? `从 Cursor 导入的对话${label}及后续进展` : "此前的对话";
+    const source = imported?.source === "handoff" ? `上一会话${label}的交接摘要及后续进展` : imported ? `从 Cursor 导入的对话${label}及后续进展` : "此前的对话";
     const header = `以下是${source}，请在已有进展上继续。\n\n`;
     const omittedLabel = (count: number): string => `（较早的 ${count} 条消息已省略）\n\n`;
     const maxCount = messages.length + (imported?.omitted ?? 0) + (imported?.blocks.length ?? 0);

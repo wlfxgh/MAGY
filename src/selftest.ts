@@ -3,6 +3,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { MAX_SNAPSHOT_BYTES, readSnapshot, restoreSnapshot } from "./chat/fileSnapshots";
+import { TurnJournal, TurnRecorder, turnView } from "./chat/turnJournal";
+import { buildHandoff } from "./chat/handoff";
 import { AcpConnection, isAuthError, RpcError } from "./acp/connection";
 import { FrameDecoder } from "./acp/framer";
 import { flattenOptions, mergeTokenUsage, readAntigravityTier, readPromptCapabilities, readPromptUsage } from "./acp/content";
@@ -1402,4 +1405,124 @@ test("image attachment size is checked from the bytes carried on the wire", () =
     const data = "A".repeat(Math.ceil((MAX_IMAGE_BYTES + 1) / 3) * 4);
     const result = createImageAttachment({ data, mimeType: "image/png", sizeBytes: 1 }, "oversize");
     assert.match(result.error ?? "", /不能超过/);
+});
+
+test("client read observations use actual clipped lines and response length; native read requests stay distinct", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-turn-read-"));
+    const file = path.join(root, "sample.txt");
+    try {
+        fs.writeFileSync(file, ["one", "two", "x".repeat(MAX_READ_CHARS + 1), "four"].join("\n"));
+        const observer = new TurnRecorder("one", [], [root], root);
+        const tools = new ClientTools(() => [root]);
+        let length = 0;
+        for (const line of [1, 2, 3, 3, 55]) {
+            const reply = await tools.handle("fs/read_text_file", { path: file, line, limit: 12 }, observer) as { content: string };
+            length += reply.content.length;
+        }
+        observer.agentRead("first", file, 1, 4);
+        observer.agentRead("first", file);
+        observer.agentRead("second", file, 3, 8);
+        const turn = observer.finish("session");
+        assert.equal(turn.readCount, 5);
+        assert.equal(turn.readChars, length);
+        assert.deepEqual(turn.reads.map((r) => [r.first, r.last, r.partial, r.repeated]),
+            [[1, 2, false, []], [2, 2, false, [[2, 2]]], [3, 3, true, []], [3, 3, true, [[3, 3]]], [55, 54, false, []]]);
+        assert.deepEqual(turn.agentReads.map((r) => r.repeated), [[], [[3, 4]]]);
+    } finally {
+        fs.unlinkSync(file);
+        fs.rmdirSync(root);
+    }
+});
+
+test("round-trips exact UTF-8 bytes, guards later disk/editor edits and only removes files this turn created", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-turn-undo-"));
+    const old = path.join(root, "old.ts"), fresh = path.join(root, "new.ts");
+    const original = "\uFEFF原文\r\n";
+    try {
+        fs.writeFileSync(old, original);
+        const observer = new TurnRecorder("edit", [], [root], root);
+        const tools = new ClientTools(() => [root]);
+        for (const [file, text] of [[old, "intermediate"], [old, "after"], [fresh, "created"]]) {
+            await tools.handle("fs/write_text_file", { path: file, content: text }, observer);
+        }
+        const turn = observer.finish("one");
+        const [a, b] = turn.files.map((file) => file.snapshot!);
+        assert.deepEqual(a, { before: original, after: "after" });
+        assert.deepEqual(b, { before: null, after: "created" });
+        assert.equal(restoreSnapshot(old, a, [root], () => true), false);
+        fs.writeFileSync(old, "user work");
+        assert.equal(restoreSnapshot(old, a, [root], () => false), false);
+        assert.equal(fs.readFileSync(old, "utf8"), "user work");
+        fs.writeFileSync(old, "after");
+        assert.equal(restoreSnapshot(old, a, [path.join(root, "elsewhere")], () => false), false);
+        assert.equal(restoreSnapshot(old, a, [root], () => false), true);
+        assert.deepEqual(fs.readFileSync(old), Buffer.from(original));
+        assert.equal(restoreSnapshot(fresh, b, [root], () => false), true);
+        assert.equal(fs.existsSync(fresh), false);
+        assert.doesNotMatch(JSON.stringify(turnView(turn)), /原文|intermediate/);
+    } finally {
+        for (const file of [old, fresh]) { if (fs.existsSync(file)) { fs.unlinkSync(file); } }
+        fs.rmdirSync(root);
+    }
+});
+
+test("discontinuous edits, large or non-text files and AGY-only diff fragments stay review-only", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "magy-turn-diff-"));
+    const file = path.join(root, "a");
+    try {
+        fs.writeFileSync(file, Buffer.alloc(MAX_SNAPSHOT_BYTES + 1));
+        assert.equal(readSnapshot(file, [root]), undefined);
+        fs.writeFileSync(file, Buffer.from([0xff, 0xfe]));
+        assert.equal(readSnapshot(file, [root]), undefined);
+        const rec = new TurnRecorder("edit", [], [root], root);
+        rec.write(file, { before: "old", after: "first" });
+        rec.write(file, { before: "edited outside", after: "second" });
+        rec.report(file, { path: file, oldText: "snippet", newText: "change" });
+        rec.report("b", { path: "b", oldText: "snippet2", newText: "change2" });
+        const turn = rec.finish("chat");
+        assert.deepEqual(turnView(turn).files.map((f) => [f.hasDiff, f.canUndo]), [[true, false], [true, false]]);
+    } finally {
+        fs.unlinkSync(file);
+        fs.rmdirSync(root);
+    }
+});
+
+test("persistent turn details match the replayed prompt and reply, leaving ambiguous and older history untouched", () => {
+    const storage = makeMemoryMemento();
+    const journal = new TurnJournal(storage, (error) => { throw error; });
+    const make = (reply: string) => {
+        const recorder = new TurnRecorder("继续", [], [], ".");
+        recorder.answer(reply, { id: "a", role: "assistant", text: reply });
+        const turn = recorder.finish("active");
+        journal.put(turn);
+        return turn.id;
+    };
+    const first = make("答一"), second = make("答二");
+    const chat = createDraftChat({ acpSessionId: "active" });
+    for (const [i, answer] of ["早期回答", "答一", "答二"].entries()) {
+        chat.messages.push({ id: `${i}u`, role: "user", text: "继续" }, { id: `${i}a`, role: "assistant", text: answer });
+    }
+    const reload = new TurnJournal(storage, (error) => { throw error; });
+    reload.attachReplay(chat);
+    assert.deepEqual(chat.messages.filter((m) => m.role === "assistant").map((m) => m.turn?.id), [undefined, first, second]);
+    chat.messages[3].turn = undefined;
+    chat.messages.push({ id: "4u", role: "user", text: "继续" }, { id: "4a", role: "assistant", text: "答一" });
+    reload.attachReplay(chat);
+    assert.equal(chat.messages[3].turn, undefined);
+    assert.equal(chat.messages[7].turn, undefined);
+    reload.delete("active");
+    assert.equal(new TurnJournal(storage, (error) => { throw error; }).get("active", second), undefined);
+});
+
+test("editable handoff uses confirmed decisions, paths, command exits and pending plan items", () => {
+    const chat = createDraftChat({ title: "A", messages: [
+        { id: "1", role: "user", text: "修复读取" }, { id: "2", role: "assistant", text: "决定保留换行。" },
+        { id: "3", role: "tool", kind: "edit", text: "", diffs: [{ path: "a.ts", oldText: "private source" }] },
+        { id: "4", role: "tool", kind: "execute", title: "npm test", detail: "退出 1", text: "private log" },
+        { id: "5", role: "tool", kind: "plan", text: "- [pending] 重跑测试" },
+        { id: "6", role: "user", text: "queued request" }, { id: "7", role: "thought", text: "private thought" },
+    ] });
+    const text = buildHandoff(chat, (m) => m.id !== "6");
+    for (const expected of ["修复读取", "决定保留换行", "a.ts", "npm test（退出 1）", "重跑测试"]) { assert.ok(text.includes(expected)); }
+    assert.doesNotMatch(text, /private|queued request/);
 });

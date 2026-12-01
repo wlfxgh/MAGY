@@ -5,6 +5,7 @@ import { renderElicitation, type ElicitationContext } from "./elicitation";
 import { handleExtensionsHostMessage, renderExtensions, type ExtensionsContext } from "./extensions";
 import { renderHistory, renderHistoryConfirm, renderHistoryItems, type HistoryContext } from "./history";
 import { attachmentIconSvg, iconSvg } from "./icons";
+import { renderTurn, setupTurnDialogs } from "./turns";
 import { renderMarkdown } from "./markdown";
 import { applyTypography, renderSettings, type SettingsContext } from "./settings";
 import { renderSetup, shouldShowSetup, type SetupContext } from "./setup";
@@ -86,6 +87,8 @@ const ui: UiState = {
     userToggled: new Map(),
     msgStatus: new Map(),
 };
+
+const turnDialogs = setupTurnDialogs(vscode, ui, inputEl);
 
 const stageStack = document.createElement("div");
 stageStack.id = "stage-stack";
@@ -577,6 +580,7 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
     if (!message || typeof message !== "object") {
         return;
     }
+    turnDialogs.handle(message);
     if (message.type === "snapshot") {
         closePicker();
         ui.userToggled.clear();
@@ -681,6 +685,12 @@ function upsertMessage(message: StoredMessage): void {
         updateDetailsNode(existing, message, true);
     } else if (existing && message.role === "assistant" && existing.classList.contains("assistant")) {
         const head = existing.querySelector<HTMLElement>(":scope > .msg-head");
+        if (message.turn) {
+            const previous = existing.querySelector<HTMLDetailsElement>(":scope > .turn-record");
+            const panel = renderTurn(message.turn, vscode);
+            panel.open = !!previous?.open;
+            if (previous) { previous.replaceWith(panel); } else { existing.append(panel); }
+        }
         if (head && message.text && !head.querySelector(".msg-copy-btn")) {
             head.append(makeCopyButton(message.id));
         }
@@ -1320,6 +1330,7 @@ function renderMessage(message: StoredMessage, prevMessage: StoredMessage | null
         body.innerHTML = renderMarkdown(message.text);
         node.append(body);
     }
+    if (message.turn) { node.append(renderTurn(message.turn, vscode)); }
     return node;
 }
 
@@ -1452,6 +1463,7 @@ function renderAttachment(attachment: CodeAttachment): HTMLElement {
 }
 
 function renderChrome(): void {
+    turnDialogs.update();
     applyTypography(ui);
     messagesEl.dataset.detail = currentOutputDetail();
     const busy = Boolean(ui.state.busy);

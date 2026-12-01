@@ -2,6 +2,7 @@ import { ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { MAX_SNAPSHOT_BYTES, readSnapshot, type FileSnapshot } from "../chat/fileSnapshots";
 import { asRecord } from "../util";
 
 export const DEFAULT_READ_LINE_LIMIT = 600;
@@ -20,11 +21,17 @@ interface ManagedTerminal {
     done: Promise<void>;
 }
 
+export interface ToolObserver {
+    read(file: string, first: number, last: number, chars: number, partial: boolean): void;
+    write(file: string, snapshot?: FileSnapshot): void;
+}
+
 /** Slices text by 1-based line and char bounds so a single ACP file read cannot flood context. */
 export function readTextFileSlice(
     rawText: string,
     lineParam?: unknown,
     limitParam?: unknown,
+    report?: (first: number, last: number, chars: number, partial: boolean) => void,
 ): { content: string; truncated: boolean } {
     const hasLine = lineParam !== undefined && lineParam !== null;
     const hasLimit = limitParam !== undefined && limitParam !== null;
@@ -32,11 +39,13 @@ export function readTextFileSlice(
     const totalLines = lines.length;
     const start = hasLine ? Math.max(Math.floor(Number(lineParam) || 1) - 1, 0) : 0;
     if (start >= totalLines) {
+        report?.(start + 1, start, 0, false);
         return { content: "", truncated: false };
     }
 
     const requestedLimit = hasLimit ? Math.max(Math.floor(Number(limitParam) || 0), 0) : DEFAULT_READ_LINE_LIMIT;
     if (hasLimit && requestedLimit === 0) {
+        report?.(start + 1, start, 0, false);
         return { content: "", truncated: false };
     }
     const effectiveLimit = Math.min(requestedLimit, MAX_READ_LINE_LIMIT);
@@ -59,6 +68,7 @@ export function readTextFileSlice(
     const body = returned.join("\n");
     const endLine = start + returned.length;
     if (!partialLine && endLine === totalLines) {
+        report?.(start + 1, endLine, body.length, false);
         return { content: body, truncated: false };
     }
     const reason = partialLine || returned.length < window.length ? "单次读取字符上限" : "单次读取行数上限";
@@ -69,7 +79,9 @@ export function readTextFileSlice(
     if (endLine < totalLines) {
         details.push(`读取后续行请传入 line: ${endLine + 1}, limit: ${DEFAULT_READ_LINE_LIMIT}`);
     }
-    return { content: `${body}\n\n[... 已按${reason}截断，${details.join("。")}]`, truncated: true };
+    const content = `${body}\n\n[... 已按${reason}截断，${details.join("。")}]`;
+    report?.(start + 1, endLine, content.length, partialLine);
+    return { content, truncated: true };
 }
 
 /** Normalizes terminal output byte limit to a bounded default that protects model context. */
@@ -92,13 +104,13 @@ export class ClientTools {
         private readonly isWorkspaceTrusted: () => boolean = () => true,
     ) {}
 
-    async handle(method: string, params: unknown): Promise<unknown> {
+    async handle(method: string, params: unknown, observer?: ToolObserver): Promise<unknown> {
         const record = asRecord(params);
         switch (method) {
             case "fs/read_text_file":
-                return this.readFile(record);
+                return this.readFile(record, observer);
             case "fs/write_text_file":
-                return this.writeFile(record);
+                return this.writeFile(record, observer);
             case "terminal/create":
                 return this.createTerminal(record);
             case "terminal/output":
@@ -121,19 +133,24 @@ export class ClientTools {
         this.terminals.clear();
     }
 
-    private async readFile(params: Record<string, unknown>): Promise<{ content: string }> {
-        const filePath = requiredPath(params.path);
+    private async readFile(params: Record<string, unknown>, observer?: ToolObserver): Promise<{ content: string }> {
+        const filePath = path.resolve(requiredPath(params.path));
         const raw = await fs.readFile(filePath);
-        const sliced = readTextFileSlice(raw.toString("utf8"), params.line, params.limit);
+        const sliced = readTextFileSlice(raw.toString("utf8"), params.line, params.limit,
+            observer && ((first, last, chars, partial) => observer.read(filePath, first, last, chars, partial)));
         return { content: sliced.content };
     }
 
-    private async writeFile(params: Record<string, unknown>): Promise<Record<string, never>> {
+    private async writeFile(params: Record<string, unknown>, observer?: ToolObserver): Promise<Record<string, never>> {
         this.assertTrusted();
-        const filePath = requiredPath(params.path);
+        const filePath = path.resolve(requiredPath(params.path));
         this.assertAllowed(filePath);
         await fs.mkdir(path.dirname(filePath), { recursive: true });
-        await fs.writeFile(filePath, String(params.content ?? ""), "utf8");
+        const after = String(params.content ?? "");
+        const before = observer && Buffer.byteLength(after) <= MAX_SNAPSHOT_BYTES && !after.includes("\0")
+            ? readSnapshot(filePath, this.roots()) : undefined;
+        await fs.writeFile(filePath, after, "utf8");
+        observer?.write(filePath, before === undefined ? undefined : { before, after });
         return {};
     }
 

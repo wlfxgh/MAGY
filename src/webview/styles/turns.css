@@ -1,0 +1,36 @@
+.turn-record {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  padding: 6px 0;
+  font-size: var(--font-size-sm);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.turn-record > summary, #turn-dialog summary { cursor: pointer; }
+.turn-record dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; }
+.turn-record dd { margin: 0; font-variant-numeric: tabular-nums; color: var(--ink); }
+.turn-record h4, #turn-dialog h4 { margin: 14px 0 4px; color: var(--ink); }
+.turn-record p, #turn-dialog p { margin: 6px 0; }
+.turn-file { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 0; }
+.turn-file span { flex: 1 1 100%; overflow-wrap: anywhere; }
+.turn-file small { color: var(--muted); }
+#turn-dialog {
+  box-sizing: border-box;
+  width: min(580px, 95vw);
+  max-height: 88vh;
+  padding: 14px;
+  overflow: auto;
+  color: var(--ink);
+  background: var(--vscode-editor-background);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+#turn-dialog::backdrop { background: rgb(0 0 0 / 42%); }
+#turn-dialog header { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+#turn-dialog h3 { margin: 0; }
+#turn-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 36vh; overflow: auto; }
+#turn-dialog textarea { display: block; width: 100%; box-sizing: border-box; height: 46vh; resize: vertical; margin: 8px 0; }
+#turn-dialog details { margin-top: 12px; }
+#turn-dialog button, .turn-file button { border: 1px solid var(--line); border-radius: 5px; padding: 3px 7px; color: var(--ink); background: var(--container-low); }
+#turn-dialog > button { margin: 4px 6px 0 0; }
+#turn-dialog button:hover, .turn-file button:hover { color: var(--vscode-textLink-foreground); }

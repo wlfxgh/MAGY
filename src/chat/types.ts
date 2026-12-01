@@ -161,6 +161,50 @@ export interface QuotaStateView {
     upgradeUri?: string;
 }
 
+export interface TurnRead {
+    path: string;
+    first: number;
+    last: number;
+    chars: number;
+    partial: boolean;
+    repeated: [number, number][];
+}
+
+export interface AgentRead {
+    path: string;
+    first?: number;
+    last?: number;
+    repeated: [number, number][];
+}
+
+export interface TurnFileView {
+    id: string;
+    path: string;
+    hasDiff: boolean;
+    canUndo: boolean;
+    note?: string;
+}
+
+export interface TurnView {
+    id: string;
+    usage?: TokenUsage;
+    toolCalls: number;
+    readCount: number;
+    readChars: number;
+    reads: TurnRead[];
+    files: TurnFileView[];
+    agentReads: AgentRead[];
+}
+
+export interface PromptPreview {
+    body: string;
+    history: string;
+    historyMode: "none" | "attached" | "conditional";
+    localCommand?: boolean;
+    queued?: boolean;
+    attachments: { id: string; kind: AttachmentKind; name: string; sizeBytes?: number }[];
+}
+
 export interface StoredMessage {
     id: string;
     role: MessageRole;
@@ -176,6 +220,7 @@ export interface StoredMessage {
     finishedAt?: number;
     imported?: boolean;
     attachments?: CodeAttachment[];
+    turn?: TurnView;
 }
 
 export interface ChatMeta {
@@ -200,7 +245,7 @@ export interface ChatRecord extends ChatMeta {
     createdAt: number;
     draft?: boolean;
     needsContext: boolean;
-    importedHistory?: ContinuationHistory & { title?: string };
+    importedHistory?: ContinuationHistory & { title?: string; source?: "handoff" };
     tokenStats?: ChatTokenStats;
     messages: StoredMessage[];
 }
@@ -342,6 +387,9 @@ export type HostMessage =
     | { type: "snapshot"; state: ViewState }
     | { type: "delta"; message: StoredMessage }
     | { type: "status"; state: ViewState }
+    | { type: "promptPreview"; requestId: number; preview: PromptPreview }
+    | { type: "handoffDraft"; chatId: string; text: string }
+    | { type: "handoffStarted" }
     | { type: "toggleHistory" }
     | { type: "toggleSettings" }
     | { type: "toggleUsage"; open?: boolean }
@@ -352,6 +400,10 @@ export type HostMessage =
 export type WebviewMessage =
     | { type: "ready" }
     | { type: "send"; text: string }
+    | { type: "previewPrompt"; requestId: number; text: string }
+    | { type: "makeHandoff" }
+    | { type: "saveHandoff" | "continueHandoff"; chatId: string; text: string }
+    | { type: "viewTurnFile" | "undoTurnFile"; turnId: string; fileId: string }
     | { type: "compactChat" }
     | { type: "removeAttachment"; id: string }
     | { type: "pickImages" }
