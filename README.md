@@ -2,7 +2,7 @@
 
 在 VS Code 与 Cursor 侧边栏中集成系统 Antigravity CLI（`agy`）的 AI 编程助手扩展。基于 ACP（Agent Client Protocol）协议，提供流式对话、代码与图片上下文、逐轮改动审查、MCP / Skills 管理以及用量与费用统计。
 
-> 需要本机已安装 Antigravity CLI（`agy`），支持 VS Code `^1.120.0` 与 Cursor。
+> 需要本机已安装 Antigravity CLI（`agy`），支持 VS Code 与 Cursor。
 
 ## 核心功能
 
