@@ -118,7 +118,7 @@ button.primary, #send {
   border-color: transparent;
   background: var(--vscode-button-background);
   color: var(--vscode-button-foreground);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius);
 }
 
 button.primary:hover, #send:hover {

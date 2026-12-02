@@ -1,5 +1,6 @@
 import { computeCacheMetrics } from "../chat/pricing";
 import type { HostMessage, PromptPreview, TurnView } from "../chat/types";
+import { ICON_CLOSE } from "./icons";
 import type { UiState, VsCodeApi } from "./types";
 import { formatByteSize } from "./utils";
 
@@ -73,7 +74,14 @@ export function setupTurnDialogs(api: VsCodeApi, ui: UiState, input: HTMLTextAre
     const isBusy = () => ui.state.busy || !!ui.state.historyLoading;
     const open = (title: string) => {
         const head = document.createElement("header");
-        head.append(element("h3", title), button("关闭", () => dialog.close()));
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "history-close-btn";
+        closeBtn.title = "关闭";
+        closeBtn.setAttribute("aria-label", "关闭");
+        closeBtn.innerHTML = ICON_CLOSE;
+        closeBtn.addEventListener("click", () => dialog.close());
+        head.append(element("h3", title), closeBtn);
         dialog.replaceChildren(head);
         if (!dialog.open) { dialog.showModal(); }
     };
@@ -122,8 +130,12 @@ export function setupTurnDialogs(api: VsCodeApi, ui: UiState, input: HTMLTextAre
                 editor.maxLength = 24_000;
                 const save = button("保存 Markdown…", () => api.postMessage({ type: "saveHandoff", chatId: handoffId, text: editor.value }));
                 const start = button("带到当前工作区的新会话", () => api.postMessage({ type: "continueHandoff", chatId: handoffId, text: editor.value }));
+                start.classList.add("turn-btn-primary");
+                const actions = document.createElement("div");
+                actions.className = "turn-dialog-actions";
+                actions.append(save, start);
                 editor.addEventListener("input", () => { save.disabled = start.disabled = !editor.value.trim(); });
-                dialog.append(element("p", "核对并编辑摘要。新会话首次发送任务时会附上这份文本。"), editor, save, start);
+                dialog.append(element("p", "核对并编辑摘要。新会话首次发送任务时会附上这份文本。"), editor, actions);
                 editor.focus();
             }
         },

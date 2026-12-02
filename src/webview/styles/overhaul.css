@@ -78,57 +78,6 @@ summary:focus-visible {
   min-width: 0;
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-
-.mark-wrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  width: 30px;
-  height: 30px;
-  border: 1px solid color-mix(in srgb, var(--magy-accent) 28%, var(--magy-line));
-  border-radius: var(--radius);
-  background: var(--magy-surface-active);
-}
-
-.mark {
-  display: block;
-  width: 22px;
-  height: 22px;
-  object-fit: contain;
-}
-
-.brand-copy {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  min-width: 0;
-  line-height: 1.15;
-}
-
-.brand-product {
-  color: var(--ink);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
-.brand-name {
-  max-width: 220px;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .bar-top-actions {
   display: flex;
   align-items: center;
@@ -1014,7 +963,6 @@ footer {
 
 .history-head-btn,
 .history-close-btn,
-.settings-mini-btn,
 .ext-icon-btn,
 .compact-alert-close {
   border: 1px solid transparent;
@@ -1024,7 +972,6 @@ footer {
 
 .history-head-btn:hover,
 .history-close-btn:hover,
-.settings-mini-btn:hover,
 .ext-icon-btn:hover,
 .compact-alert-close:hover {
   border-color: var(--magy-line);
@@ -1106,9 +1053,14 @@ footer {
   color: var(--magy-accent);
 }
 
-.history-search-wrap,
-.ext-search-wrap {
+.history-search-wrap {
   margin: 7px 10px 5px;
+  border-color: var(--magy-line);
+  border-radius: var(--radius);
+  background: var(--magy-canvas);
+}
+
+.ext-search-wrap {
   border-color: var(--magy-line);
   border-radius: var(--radius);
   background: var(--magy-canvas);
@@ -1230,7 +1182,7 @@ footer {
 }
 
 .settings-switch {
-  width: 30px;
+  width: 32px;
   height: 18px;
   background: color-mix(in srgb, var(--ink) 24%, transparent);
 }
@@ -1322,9 +1274,15 @@ footer > #elicitation {
 
 /* Extension cards and usage meters */
 .usage-quota-group {
-  border-color: var(--magy-line);
-  border-radius: var(--radius);
-  background: var(--magy-surface);
+  padding: 9px 0 0;
+  border-top: 1px solid var(--magy-line);
+  border-radius: 0;
+  background: transparent;
+}
+
+.usage-quota-group:first-child {
+  padding-top: 0;
+  border-top: 0;
 }
 
 .ext-row {
@@ -1497,10 +1455,6 @@ footer > #elicitation {
     padding-left: 9px;
   }
 
-  .brand-name {
-    max-width: 150px;
-  }
-
   #messages {
     padding-right: 11px;
     padding-left: 11px;
@@ -1526,19 +1480,6 @@ footer > #elicitation {
 }
 
 @media (max-width: 420px) {
-  .brand-name {
-    max-width: 105px;
-  }
-
-  .bar-top-actions .tool-primary > span {
-    display: none;
-  }
-
-  .bar-top-actions .tool-primary {
-    width: 30px;
-    padding: 0;
-  }
-
   #messages {
     padding-right: 8px;
     padding-left: 8px;
@@ -1559,7 +1500,7 @@ footer > #elicitation {
   }
 
   .composer-tool {
-    width: 25px;
+    width: 28px;
   }
 
   #send {

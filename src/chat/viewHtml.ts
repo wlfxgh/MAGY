@@ -66,7 +66,6 @@ export function renderChatHtml(webview: vscode.Webview, extensionUri: vscode.Uri
     const nonce = randomUUID().replace(/-/g, "");
     const script = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, "out", "webview", "ui.js"));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, "out", "webview", "ui.css"));
-    const icon = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, "media", "icon.png"));
     const csp = webview.cspSource;
     return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -80,13 +79,6 @@ export function renderChatHtml(webview: vscode.Webview, extensionUri: vscode.Uri
 <body class="magy-app">
 <header class="bar">
   <div class="bar-top">
-    <div class="brand">
-      <span class="mark-wrap"><img class="mark" src="${icon}" alt="" width="22" height="22"></span>
-      <span class="brand-copy">
-        <span class="brand-product">MAGY</span>
-        <span class="brand-name">新对话</span>
-      </span>
-    </div>
     <div class="bar-top-actions">
       <button id="history" class="tool" type="button" title="历史对话" aria-label="历史对话" aria-pressed="false">${UI_ICON.history}<span class="tool-label">历史</span></button>
       <button id="create" class="tool tool-primary" type="button" title="新对话" aria-label="新对话">${UI_ICON.plus}<span class="tool-label">新建</span></button>

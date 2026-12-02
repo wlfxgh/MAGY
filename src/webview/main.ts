@@ -1534,7 +1534,6 @@ function renderChrome(): void {
     statusEl.title = fullStatus.length > caption.length ? `${fullStatus}（点击打开设置）` : "点击打开设置与代理配置";
     statusEl.hidden = !caption;
     statusEl.dataset.state = ui.state.status || "";
-    renderBarTitle();
     renderHistory(historyCtx);
     renderSettings(settingsCtx, false);
     renderElicitation(elicitationCtx);
@@ -1573,18 +1572,6 @@ function syncSend(): void {
     const busy = Boolean(ui.state.busy);
     const ready = inputEl.value.trim().length > 0 || (ui.state.attachments || []).length > 0;
     sendEl.disabled = !busy && !ready && !inputEl.disabled;
-}
-
-function renderBarTitle(): void {
-    const name = document.querySelector(".brand-name");
-    if (!name) {
-        return;
-    }
-    const chat = (ui.state.chats || []).find((item) => item.id === ui.state.activeId);
-    const title = ui.state.activeTitle || (chat && chat.title) || "新对话";
-    if (name.textContent !== title) {
-        name.textContent = title;
-    }
 }
 
 function renderChips(): void {
