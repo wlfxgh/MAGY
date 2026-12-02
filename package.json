@@ -2,7 +2,7 @@
   "name": "magy",
   "displayName": "MAGY - Antigravity (反重力) AI",
   "description": "在 VS Code 和 Cursor 侧边栏中使用 Antigravity（反重力 / agy）AI 编程助手，支持代码上下文引用、交互式问答、用量统计与 Cursor 对话导入。",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "wlfxgh",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -15,8 +15,8 @@
     "url": "https://github.com/wlfxgh/MAGY/issues"
   },
   "galleryBanner": {
-    "color": "#111827",
-    "theme": "dark"
+    "color": "#EEF2FF",
+    "theme": "light"
   },
   "engines": {
     "vscode": "^1.120.0"

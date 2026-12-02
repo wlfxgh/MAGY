@@ -14,8 +14,8 @@
   --danger: var(--vscode-errorForeground);
   --warn: #d29922;
   --ok: var(--vscode-charts-green, #4ec9b0);
-  --radius: 12px;
-  --radius-sm: 8px;
+  --radius: 5px;
+  --radius-sm: 5px;
   --magy-font-size: 14px;
   --font-size: var(--magy-font-size, 14px);
   --font-size-md: calc(var(--font-size) - 0.5px);
@@ -26,7 +26,7 @@
   --container-high: color-mix(in srgb, var(--ink) 8%, var(--canvas));
   --tonal-container: color-mix(in srgb, var(--accent) 16%, var(--canvas));
   --on-tonal: var(--ink);
-  --radius-lg: 20px;
+  --radius-lg: 5px;
   --radius-pill: 999px;
   --title-size: calc(var(--font-size) + 1px);
 }

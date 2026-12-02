@@ -67,6 +67,8 @@ export function renderUsage(ctx: UsageContext): void {
     refreshBtn.type = "button";
     refreshBtn.className = `history-head-btn usage-refresh-btn${quota.loading ? " spinning" : ""}`;
     refreshBtn.title = "刷新剩余用量";
+    refreshBtn.setAttribute("aria-label", "刷新剩余用量");
+    refreshBtn.setAttribute("aria-busy", quota.loading ? "true" : "false");
     refreshBtn.disabled = Boolean(quota.loading);
     refreshBtn.innerHTML = `${ICON_REFRESH}<span>${quota.loading ? "刷新中" : "刷新"}</span>`;
     refreshBtn.addEventListener("click", () => {
@@ -495,6 +497,7 @@ function renderQuotaSection(ui: UiState, vscode: VsCodeApi): HTMLDivElement {
             const linkBtn = document.createElement("button");
             linkBtn.type = "button";
             linkBtn.className = "usage-link-btn";
+            linkBtn.setAttribute("aria-label", "打开升级页面");
             linkBtn.innerHTML = `${ICON_EXTERNAL}<span>升级</span>`;
             linkBtn.title = upgradeUri;
             linkBtn.addEventListener("click", () => {
@@ -587,7 +590,7 @@ function renderQuotaGroup(item: QuotaGroupView): HTMLDivElement {
 
 function makeMetricCell(label: string, value: string, title: string, hint?: string): HTMLDivElement {
     const cell = document.createElement("div");
-    cell.className = "usage-metric-card";
+    cell.className = "usage-metric-cell";
     cell.title = title;
     const lbl = document.createElement("div");
     lbl.className = "usage-metric-label";

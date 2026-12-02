@@ -39,6 +39,7 @@ const composerEl = document.querySelector<HTMLElement>(".composer");
 const inputEl = document.getElementById("input") as HTMLTextAreaElement;
 const attachImageButton = document.getElementById("attach-image") as HTMLButtonElement | null;
 const sendEl = document.getElementById("send") as HTMLButtonElement;
+const sendLabelEl = sendEl.querySelector<HTMLElement>(".send-label");
 const statusRowEl = document.getElementById("status-row");
 const statusEl = document.getElementById("statusline") as HTMLButtonElement;
 const usagePillEl = document.getElementById("usage-pill") as HTMLButtonElement | null;
@@ -49,6 +50,8 @@ const settingsButton = document.getElementById("settings");
 const createButton = document.getElementById("create");
 const importButton = document.getElementById("import");
 const exportButton = document.getElementById("export");
+const commandMenuEl = document.getElementById("command-menu") as HTMLDetailsElement | null;
+const commandMenuSummaryEl = commandMenuEl?.querySelector<HTMLElement>("summary") || null;
 const scrollBottomButton = document.getElementById("scroll-bottom") as HTMLButtonElement | null;
 
 const ui: UiState = {
@@ -87,6 +90,10 @@ const ui: UiState = {
     userToggled: new Map(),
     msgStatus: new Map(),
 };
+
+commandMenuEl?.addEventListener("toggle", () => {
+    commandMenuSummaryEl?.setAttribute("aria-expanded", commandMenuEl.open ? "true" : "false");
+});
 
 const turnDialogs = setupTurnDialogs(vscode, ui, inputEl);
 
@@ -171,6 +178,9 @@ function setHistoryOpen(open: boolean): void {
     if (next && ui.extensionsOpen) {
         setExtensionsOpen(false);
     }
+    if (next && commandMenuEl) {
+        commandMenuEl.open = false;
+    }
     ui.historyOpen = next;
     historyButton.classList.toggle("active", next);
     historyButton.setAttribute("aria-pressed", next ? "true" : "false");
@@ -204,6 +214,9 @@ function setSettingsOpen(open: boolean): void {
     if (next && ui.extensionsOpen) {
         setExtensionsOpen(false);
     }
+    if (next && commandMenuEl) {
+        commandMenuEl.open = false;
+    }
     ui.settingsOpen = next;
     if (settingsButton) {
         settingsButton.classList.toggle("active", next);
@@ -225,6 +238,9 @@ function setUsageOpen(open: boolean): void {
     }
     if (next && ui.extensionsOpen) {
         setExtensionsOpen(false);
+    }
+    if (next && commandMenuEl) {
+        commandMenuEl.open = false;
     }
     ui.usageOpen = next;
     if (next) {
@@ -251,6 +267,9 @@ function setExtensionsOpen(open: boolean, tab?: "mcp" | "skills"): void {
     if (next && ui.usageOpen) {
         setUsageOpen(false);
     }
+    if (next && commandMenuEl) {
+        commandMenuEl.open = false;
+    }
     ui.extensionsOpen = next;
     ui.extensionsSignature = "";
     renderExtensions(extensionsCtx);
@@ -260,6 +279,9 @@ function setExtensionsOpen(open: boolean, tab?: "mcp" | "skills"): void {
 }
 
 createButton?.addEventListener("click", () => {
+    if (commandMenuEl) {
+        commandMenuEl.open = false;
+    }
     setHistoryOpen(false);
     setSettingsOpen(false);
     setUsageOpen(false);
@@ -268,6 +290,9 @@ createButton?.addEventListener("click", () => {
 });
 
 importButton?.addEventListener("click", () => {
+    if (commandMenuEl) {
+        commandMenuEl.open = false;
+    }
     setHistoryOpen(false);
     setSettingsOpen(false);
     setUsageOpen(false);
@@ -276,6 +301,9 @@ importButton?.addEventListener("click", () => {
 });
 
 exportButton?.addEventListener("click", () => {
+    if (commandMenuEl) {
+        commandMenuEl.open = false;
+    }
     setHistoryOpen(false);
     setSettingsOpen(false);
     setUsageOpen(false);
@@ -315,6 +343,19 @@ if (settingsButton) {
         setSettingsOpen(!ui.settingsOpen);
     });
 }
+
+document.addEventListener("click", (event) => {
+    if (!commandMenuEl?.open || !(event.target instanceof Node) || commandMenuEl.contains(event.target)) {
+        return;
+    }
+    commandMenuEl.open = false;
+});
+
+commandMenuEl?.querySelectorAll<HTMLButtonElement>(".menu-item").forEach((item) => {
+    item.addEventListener("click", () => {
+        commandMenuEl.open = false;
+    });
+});
 
 attachImageButton?.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -393,21 +434,27 @@ document.addEventListener("mousedown", (event) => {
     if (ui.openPicker && !target?.closest("#picker-menu, .picker-btn")) {
         closePicker();
     }
-    if (ui.historyOpen && !target?.closest("#history-panel, #history")) {
+    if (ui.historyOpen && !target?.closest("#history-panel, #history, #command-menu")) {
         setHistoryOpen(false);
     }
-    if (ui.settingsOpen && !target?.closest("#settings-panel, #settings, #statusline")) {
+    if (ui.settingsOpen && !target?.closest("#settings-panel, #settings, #statusline, #command-menu")) {
         setSettingsOpen(false);
     }
-    if (ui.usageOpen && !target?.closest("#usage-panel, #usage, #usage-pill")) {
+    if (ui.usageOpen && !target?.closest("#usage-panel, #usage, #usage-pill, #command-menu")) {
         setUsageOpen(false);
     }
-    if (ui.extensionsOpen && !target?.closest("#extensions-panel, #extensions")) {
+    if (ui.extensionsOpen && !target?.closest("#extensions-panel, #extensions, #command-menu")) {
         setExtensionsOpen(false);
     }
 });
 
 document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && commandMenuEl?.open) {
+        event.preventDefault();
+        commandMenuEl.open = false;
+        commandMenuSummaryEl?.focus();
+        return;
+    }
     if (event.key === "Escape" && ui.openPicker) {
         closePicker();
         return;
@@ -1467,7 +1514,12 @@ function renderChrome(): void {
     applyTypography(ui);
     messagesEl.dataset.detail = currentOutputDetail();
     const busy = Boolean(ui.state.busy);
-    sendEl.textContent = busy ? "停止" : "发送";
+    const sendText = busy ? "停止" : "发送";
+    if (sendLabelEl) {
+        sendLabelEl.textContent = sendText;
+    }
+    sendEl.title = sendText;
+    sendEl.setAttribute("aria-label", sendText);
     sendEl.classList.toggle("stop", busy);
     if (attachImageButton) {
         const supported = ui.state.imageSupported !== false;

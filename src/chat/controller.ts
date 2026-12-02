@@ -3266,8 +3266,12 @@ export class ChatController implements vscode.Disposable {
     private async focus(): Promise<void> {
         try {
             await vscode.commands.executeCommand("magy.chat.focus");
-        } catch (error) {
-            this.output.appendLine(withNetworkHint(error));
+        } catch {
+            try {
+                await vscode.commands.executeCommand("workbench.view.extension.magy");
+            } catch (fallbackError) {
+                this.output.appendLine(withNetworkHint(fallbackError));
+            }
         }
     }
 

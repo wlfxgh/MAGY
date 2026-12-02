@@ -530,7 +530,7 @@ body:has(#auth:not([hidden])) #messages.stage > #stage-stack > .status[data-stat
   content: "";
   width: 8px;
   height: 8px;
-  border-radius: 2px;
+  border-radius: var(--radius);
   background: var(--vscode-button-background);
 }
 
@@ -573,7 +573,7 @@ body:has(#auth:not([hidden])) #messages.stage > #stage-stack > .status[data-stat
   margin: 14px 0 10px;
   padding: 10px 14px;
   border: 1px solid transparent;
-  border-radius: var(--radius-lg) var(--radius-lg) 4px var(--radius-lg);
+  border-radius: var(--radius);
   background: var(--tonal-container);
   color: var(--ink);
   margin-left: auto;
@@ -700,7 +700,7 @@ body:has(#auth:not([hidden])) #messages.stage > #stage-stack > .status[data-stat
   margin-bottom: 12px;
   padding: 6px 10px;
   border-left: 2px solid var(--muted);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border-radius: var(--radius);
   background: color-mix(in srgb, var(--ink) 3%, transparent);
   color: var(--muted);
   font-size: var(--font-size-sm);
@@ -1301,7 +1301,7 @@ a.file-link:hover {
   width: 13px;
   height: 13px;
   border: 1px solid color-mix(in srgb, var(--ink) 35%, transparent);
-  border-radius: 2px;
+  border-radius: var(--radius);
 }
 
 .msg-text li.task.done .box,
@@ -1569,7 +1569,7 @@ a.file-link:hover {
   margin: 10px 0;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius);
   background: color-mix(in srgb, var(--ink) 2.5%, var(--surface));
   line-height: 1.6;
 }
@@ -1645,7 +1645,7 @@ a.file-link:hover {
   max-height: 180px;
   width: auto;
   height: auto;
-  border-radius: calc(var(--radius-sm) + 1px);
+  border-radius: var(--radius);
   object-fit: contain;
   cursor: pointer;
 }

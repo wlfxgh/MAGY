@@ -1,4 +1,4 @@
-import { ICON_CLOSE, ICON_DELETE, ICON_EXTERNAL, ICON_PLUS, ICON_REFRESH, ICON_SEARCH } from "./icons";
+import { ICON_CLOSE, ICON_DELETE, ICON_EDIT, ICON_EXTERNAL, ICON_PLUS, ICON_REFRESH, ICON_SEARCH } from "./icons";
 import type {
     ExtensionScope,
     ExtensionsStateView,
@@ -168,6 +168,8 @@ export function renderExtensions(ctx: ExtensionsContext): void {
         refreshBtn.type = "button";
         refreshBtn.className = "history-head-btn ext-refresh-btn";
         refreshBtn.title = "重新扫描本地配置";
+        refreshBtn.setAttribute("aria-label", "重新扫描本地配置");
+        refreshBtn.setAttribute("aria-busy", "false");
         refreshBtn.innerHTML = `${ICON_REFRESH}<span>刷新</span>`;
         refreshBtn.addEventListener("click", () => {
             vscode.postMessage({ type: "refreshExtensions" });
@@ -184,10 +186,13 @@ export function renderExtensions(ctx: ExtensionsContext): void {
 
         const tabs = document.createElement("div");
         tabs.className = "ext-tabs";
+        tabs.setAttribute("role", "tablist");
         const mcpTab = document.createElement("button");
         mcpTab.type = "button";
         mcpTab.className = "ext-tab";
         mcpTab.dataset.tab = "mcp";
+        mcpTab.setAttribute("role", "tab");
+        mcpTab.setAttribute("aria-controls", "extensions-body");
         mcpTab.addEventListener("click", () => {
             if (ui.extensionsTab !== "mcp") {
                 ui.extensionsTab = "mcp";
@@ -201,6 +206,8 @@ export function renderExtensions(ctx: ExtensionsContext): void {
         skillTab.type = "button";
         skillTab.className = "ext-tab";
         skillTab.dataset.tab = "skills";
+        skillTab.setAttribute("role", "tab");
+        skillTab.setAttribute("aria-controls", "extensions-body");
         skillTab.addEventListener("click", () => {
             if (ui.extensionsTab !== "skills") {
                 ui.extensionsTab = "skills";
@@ -214,6 +221,7 @@ export function renderExtensions(ctx: ExtensionsContext): void {
 
         const body = document.createElement("div");
         body.className = "ext-body";
+        body.id = "extensions-body";
 
         shell.append(head, tabs, body);
         extensionsEl.append(shell);
@@ -223,6 +231,7 @@ export function renderExtensions(ctx: ExtensionsContext): void {
     if (refreshBtn) {
         refreshBtn.disabled = Boolean(ext.loading);
         refreshBtn.classList.toggle("spinning", Boolean(ext.loading));
+        refreshBtn.setAttribute("aria-busy", ext.loading ? "true" : "false");
     }
 
     const feedbackEl = extensionsEl.querySelector<HTMLElement>(".ext-feedback");
@@ -241,10 +250,12 @@ export function renderExtensions(ctx: ExtensionsContext): void {
     const skillTabEl = extensionsEl.querySelector<HTMLButtonElement>('.ext-tab[data-tab="skills"]');
     if (mcpTabEl) {
         mcpTabEl.classList.toggle("active", ui.extensionsTab === "mcp");
+        mcpTabEl.setAttribute("aria-selected", ui.extensionsTab === "mcp" ? "true" : "false");
         mcpTabEl.textContent = `MCP 服务器 (${ext.mcpServers.length})`;
     }
     if (skillTabEl) {
         skillTabEl.classList.toggle("active", ui.extensionsTab === "skills");
+        skillTabEl.setAttribute("aria-selected", ui.extensionsTab === "skills" ? "true" : "false");
         skillTabEl.textContent = `Skills 技能 (${ext.skills.length})`;
     }
 
@@ -317,8 +328,9 @@ function renderMcpTab(ctx: ExtensionsContext, body: HTMLElement, ext: Extensions
 
     const openGlobalBtn = document.createElement("button");
     openGlobalBtn.type = "button";
-    openGlobalBtn.className = "settings-mini-btn ghost";
-    openGlobalBtn.textContent = "全局 JSON";
+    openGlobalBtn.className = "settings-mini-btn ghost ext-link-btn";
+    openGlobalBtn.setAttribute("aria-label", "打开全局 MCP JSON");
+    openGlobalBtn.innerHTML = `${ICON_EXTERNAL}<span>全局 JSON</span>`;
     openGlobalBtn.title = ext.globalMcpPath;
     openGlobalBtn.addEventListener("click", () => {
         vscode.postMessage({ type: "openMcpConfig", scope: "global" });
@@ -326,8 +338,9 @@ function renderMcpTab(ctx: ExtensionsContext, body: HTMLElement, ext: Extensions
 
     const openWsBtn = document.createElement("button");
     openWsBtn.type = "button";
-    openWsBtn.className = "settings-mini-btn ghost";
-    openWsBtn.textContent = "工作区 JSON";
+    openWsBtn.className = "settings-mini-btn ghost ext-link-btn";
+    openWsBtn.setAttribute("aria-label", "打开工作区 MCP JSON");
+    openWsBtn.innerHTML = `${ICON_EXTERNAL}<span>工作区 JSON</span>`;
     openWsBtn.disabled = !ext.hasWorkspace;
     openWsBtn.title = ext.workspaceMcpPath || "打开工作区后可配置工作区级 MCP";
     openWsBtn.addEventListener("click", () => {
@@ -390,18 +403,18 @@ function renderMcpGroup(
 
     for (const server of servers) {
         const row = document.createElement("div");
-        row.className = `ext-card${server.enabled ? "" : " disabled"}`;
+        row.className = `ext-row${server.enabled ? "" : " disabled"}`;
 
         const top = document.createElement("div");
-        top.className = "ext-card-top";
+        top.className = "ext-row-top";
 
         const info = document.createElement("div");
-        info.className = "ext-card-info";
+        info.className = "ext-row-info";
 
         const titleRow = document.createElement("div");
-        titleRow.className = "ext-card-title-row";
+        titleRow.className = "ext-row-title-row";
         const name = document.createElement("span");
-        name.className = "ext-card-name";
+        name.className = "ext-row-name";
         name.textContent = server.name;
         const badge = document.createElement("span");
         badge.className = "ext-tag";
@@ -409,7 +422,7 @@ function renderMcpGroup(
         titleRow.append(name, badge);
 
         const summary = document.createElement("div");
-        summary.className = "ext-card-sub";
+        summary.className = "ext-row-sub";
         const detailText = server.transport === "http"
             ? (server.url || "")
             : [server.command, ...(server.args ?? [])].filter(Boolean).join(" ");
@@ -418,7 +431,7 @@ function renderMcpGroup(
         info.append(titleRow, summary);
 
         const controls = document.createElement("div");
-        controls.className = "ext-card-controls";
+        controls.className = "ext-row-controls";
 
         const toggleLabel = document.createElement("label");
         toggleLabel.className = "ext-switch-wrap";
@@ -441,7 +454,9 @@ function renderMcpGroup(
         const editBtn = document.createElement("button");
         editBtn.type = "button";
         editBtn.className = "ext-icon-btn";
-        editBtn.textContent = "编辑";
+        editBtn.title = `编辑 MCP ${server.name}`;
+        editBtn.setAttribute("aria-label", `编辑 MCP ${server.name}`);
+        editBtn.innerHTML = ICON_EDIT;
         editBtn.addEventListener("click", () => {
             formError = "";
             confirmDeleteKey = "";
@@ -466,6 +481,7 @@ function renderMcpGroup(
         delBtn.type = "button";
         delBtn.className = `ext-del-btn${confirmDeleteKey === delKey ? " confirming" : ""}`;
         delBtn.title = confirmDeleteKey === delKey ? "再次点击确认删除" : "删除 MCP";
+        delBtn.setAttribute("aria-label", confirmDeleteKey === delKey ? `确认删除 MCP ${server.name}` : `删除 MCP ${server.name}`);
         if (confirmDeleteKey === delKey) {
             delBtn.textContent = "确认删除";
         } else {
@@ -651,16 +667,18 @@ function renderSkillsTab(ctx: ExtensionsContext, body: HTMLElement, ext: Extensi
 
     const openGlobalCfg = document.createElement("button");
     openGlobalCfg.type = "button";
-    openGlobalCfg.className = "settings-mini-btn ghost";
-    openGlobalCfg.textContent = "全局 skills.json";
+    openGlobalCfg.className = "settings-mini-btn ghost ext-link-btn";
+    openGlobalCfg.setAttribute("aria-label", "打开全局 skills.json");
+    openGlobalCfg.innerHTML = `${ICON_EXTERNAL}<span>全局 skills.json</span>`;
     openGlobalCfg.addEventListener("click", () => {
         vscode.postMessage({ type: "openSkillsConfig", scope: "global" });
     });
 
     const openWsCfg = document.createElement("button");
     openWsCfg.type = "button";
-    openWsCfg.className = "settings-mini-btn ghost";
-    openWsCfg.textContent = "工作区 skills.json";
+    openWsCfg.className = "settings-mini-btn ghost ext-link-btn";
+    openWsCfg.setAttribute("aria-label", "打开工作区 skills.json");
+    openWsCfg.innerHTML = `${ICON_EXTERNAL}<span>工作区 skills.json</span>`;
     openWsCfg.disabled = !ext.hasWorkspace;
     openWsCfg.addEventListener("click", () => {
         vscode.postMessage({ type: "openSkillsConfig", scope: "workspace" });
@@ -760,18 +778,18 @@ function buildSkillGroups(ctx: ExtensionsContext, skills: SkillView[], query: st
 
 function renderSkillCard(ctx: ExtensionsContext, skill: SkillView): HTMLElement {
     const card = document.createElement("div");
-    card.className = `ext-card${skill.enabled ? "" : " disabled"}`;
+    card.className = `ext-row${skill.enabled ? "" : " disabled"}`;
 
     const top = document.createElement("div");
-    top.className = "ext-card-top";
+    top.className = "ext-row-top";
 
     const info = document.createElement("div");
-    info.className = "ext-card-info";
+    info.className = "ext-row-info";
 
     const titleRow = document.createElement("div");
-    titleRow.className = "ext-card-title-row";
+    titleRow.className = "ext-row-title-row";
     const name = document.createElement("span");
-    name.className = "ext-card-name";
+    name.className = "ext-row-name";
     name.textContent = `/${skill.name}`;
     titleRow.append(name);
 
@@ -797,18 +815,19 @@ function renderSkillCard(ctx: ExtensionsContext, skill: SkillView): HTMLElement 
     }
 
     const desc = document.createElement("div");
-    desc.className = "ext-card-desc";
+    desc.className = "ext-row-desc";
     desc.textContent = skill.description || "无描述";
     desc.title = skill.filePath;
     info.append(titleRow, desc);
 
     const controls = document.createElement("div");
-    controls.className = "ext-card-controls";
+    controls.className = "ext-row-controls";
 
     const openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "ext-icon-btn";
     openBtn.title = `在编辑器中打开 ${skill.filePath}`;
+    openBtn.setAttribute("aria-label", `在编辑器中打开 ${skill.filePath}`);
     openBtn.innerHTML = ICON_EXTERNAL;
     openBtn.addEventListener("click", () => {
         ctx.vscode.postMessage({ type: "openSkillFile", filePath: skill.filePath });
@@ -819,7 +838,9 @@ function renderSkillCard(ctx: ExtensionsContext, skill: SkillView): HTMLElement 
         const editBtn = document.createElement("button");
         editBtn.type = "button";
         editBtn.className = "ext-icon-btn";
-        editBtn.textContent = "编辑";
+        editBtn.title = `编辑 Skill ${skill.name}`;
+        editBtn.setAttribute("aria-label", `编辑 Skill ${skill.name}`);
+        editBtn.innerHTML = ICON_EDIT;
         editBtn.addEventListener("click", () => {
             ctx.vscode.postMessage({ type: "loadSkillDetail", id: skill.id });
         });
@@ -830,6 +851,7 @@ function renderSkillCard(ctx: ExtensionsContext, skill: SkillView): HTMLElement 
         delBtn.type = "button";
         delBtn.className = `ext-del-btn${confirmDeleteKey === delKey ? " confirming" : ""}`;
         delBtn.title = confirmDeleteKey === delKey ? "再次点击确认删除" : "删除 Skill";
+        delBtn.setAttribute("aria-label", confirmDeleteKey === delKey ? `确认删除 Skill ${skill.name}` : `删除 Skill ${skill.name}`);
         if (confirmDeleteKey === delKey) {
             delBtn.textContent = "确认删除";
         } else {

@@ -1,5 +1,5 @@
 import { describeOutputDetail, normalizeOutputDetail, OUTPUT_DETAIL_OPTIONS } from "../chat/outputDetail";
-import { ICON_CLOSE, ICON_EXTERNAL } from "./icons";
+import { ICON_CLOSE, ICON_EXTERNAL, ICON_MINUS, ICON_PLUS } from "./icons";
 import type { OutputDetailLevel, SettingsPatch, SettingsView, UiState, VsCodeApi } from "./types";
 import { clampFontSize, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, proxyDisplay } from "./utils";
 
@@ -149,6 +149,7 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         ideBtn.type = "button";
         ideBtn.className = "history-head-btn";
         ideBtn.title = "在编辑器设置中打开";
+        ideBtn.setAttribute("aria-label", "在编辑器设置中打开全部设置");
         ideBtn.innerHTML = `${ICON_EXTERNAL}<span>全部设置</span>`;
         ideBtn.addEventListener("click", () => {
             vscode.postMessage({ type: "openIdeSettings" });
@@ -274,7 +275,8 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         decBtn.className = "settings-mini-btn settings-font-step";
         decBtn.dataset.fontAction = "dec";
         decBtn.title = "减小字体";
-        decBtn.textContent = "A-";
+        decBtn.setAttribute("aria-label", "减小字体");
+        decBtn.innerHTML = ICON_MINUS;
 
         const fontValueWrap = document.createElement("div");
         fontValueWrap.className = "settings-font-value";
@@ -296,7 +298,8 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         incBtn.className = "settings-mini-btn settings-font-step";
         incBtn.dataset.fontAction = "inc";
         incBtn.title = "增大字体";
-        incBtn.textContent = "A+";
+        incBtn.setAttribute("aria-label", "增大字体");
+        incBtn.innerHTML = ICON_PLUS;
         fontStepper.append(decBtn, fontValueWrap, incBtn);
 
         const fontResetBtn = document.createElement("button");

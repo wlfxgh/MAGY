@@ -1,4 +1,5 @@
 import type { AttachmentKind } from "./types";
+import { COMMON_ICON } from "../commonIcons";
 
 const TOOL_ICONS: Record<string, string> = {
     thought: '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M40 20C40 26.8077 35.7484 32.6224 29.7555 34.9336H18.2445C12.2516 32.6224 8 26.8077 8 20C8 11.1634 15.1634 4 24 4C32.8366 4 40 11.1634 40 20Z" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M29.7557 34.9336L29.0766 43.0831C29.0334 43.6014 28.6001 44 28.08 44H19.9203C19.4002 44 18.9669 43.6014 18.9238 43.0831L18.2446 34.9336" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 17V23L24 20L30 23V17" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -10,25 +11,29 @@ const TOOL_ICONS: Record<string, string> = {
     tool: '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M44 16C44 22.6274 38.6274 28 32 28C29.9733 28 28.0639 27.4975 26.3896 26.6104L9 44L4 39L21.3896 21.6104C20.5025 19.9361 20 18.0267 20 16C20 9.37258 25.3726 4 32 4C34.0267 4 35.9361 4.50245 37.6104 5.38959L30 13L35 18L42.6104 10.3896C43.4975 12.0639 44 13.9733 44 16Z" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
-export const ICON_PLUS = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24.0605 10L24.0239 38" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 24L38 24" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+export const ICON_PLUS = COMMON_ICON.plus;
 
-export const ICON_CLOSE = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M8 8L40 40" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 40L40 8" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+export const ICON_MINUS = COMMON_ICON.minus;
 
-export const ICON_SEARCH = TOOL_ICONS.search;
+export const ICON_CLOSE = COMMON_ICON.close;
 
-export const ICON_EXTERNAL = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M28 6H42V20" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M42 29.4737V39C42 40.6569 40.6569 42 39 42H9C7.34315 42 6 40.6569 6 39V9C6 7.34315 7.34315 6 9 6L18 6" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M25.7998 22.1999L41.0998 6.8999" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+export const ICON_EDIT = COMMON_ICON.edit;
+
+export const ICON_SEARCH = COMMON_ICON.search;
+
+export const ICON_EXTERNAL = COMMON_ICON.external;
 
 export const ICON_IMPORT = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M5 30L10 6H38L43 30" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 30H14.9091L16.7273 36H31.2727L33.0909 30H43V43H5V30Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><path d="M18 20L24 26L30 20" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 26V14" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 export const ICON_EXPORT = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M5 30L10 6H38L43 30" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 30H14.9091L16.7273 36H31.2727L33.0909 30H43V43H5V30Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><path d="M18 19L24 13L30 19" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 13V25" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
-export const ICON_CHAT = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M4 6H44V36H29L24 41L19 36H4V6Z" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M23 21H25.0025" stroke="currentColor" stroke-width="4.2" stroke-linecap="round"/><path d="M33.001 21H34.9999" stroke="currentColor" stroke-width="4.2" stroke-linecap="round"/><path d="M13.001 21H14.9999" stroke="currentColor" stroke-width="4.2" stroke-linecap="round"/></svg>';
+export const ICON_CHAT = COMMON_ICON.chat;
 
-export const ICON_DELETE = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M9 10V44H39V10H9Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><path d="M20 20V33" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M28 20V33" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 10H44" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 10L19.289 4H28.7771L32 10H16Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/></svg>';
+export const ICON_DELETE = COMMON_ICON.delete;
 
 export const ICON_USAGE = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M6 42H42" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><rect x="10" y="24" width="6" height="12" rx="1" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><rect x="21" y="14" width="6" height="22" rx="1" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/><rect x="32" y="8" width="6" height="28" rx="1" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/></svg>';
 
-export const ICON_REFRESH = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M42 8V24" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M6 24V40" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M42 24C42 14.0589 33.9411 6 24 6C18.9145 6 14.3216 8.10896 11.0481 11.5M6 24C6 33.9411 14.0589 42 24 42C28.8556 42 33.2622 40.0774 36.5 36.9519" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+export const ICON_REFRESH = COMMON_ICON.refresh;
 
 export function iconSvg(kind: string): string {
     return TOOL_ICONS[kind] || TOOL_ICONS.tool;

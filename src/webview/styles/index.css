@@ -1,5 +1,4 @@
 @import "./base.css";
-@import "./header.css";
 @import "./settings.css";
 @import "./history.css";
 @import "./messages.css";
@@ -8,3 +7,5 @@
 @import "./motion.css";
 @import "./extensions.css";
 @import "./turns.css";
+@import "./overhaul.css";
+@import "./redesign.css";

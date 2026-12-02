@@ -19,7 +19,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         output,
         controller,
         vscode.window.registerWebviewViewProvider("magy.chat", provider, { webviewOptions: { retainContextWhenHidden: true } }),
-        vscode.commands.registerCommand("magy.focus", () => vscode.commands.executeCommand("magy.chat.focus")),
+        vscode.commands.registerCommand("magy.focus", async () => {
+            try {
+                await vscode.commands.executeCommand("magy.chat.focus");
+            } catch {
+                await vscode.commands.executeCommand("workbench.view.extension.magy");
+            }
+        }),
         vscode.commands.registerCommand("magy.showHistory", () => controller.toggleHistory()),
         vscode.commands.registerCommand("magy.newChat", () => controller.newChat()),
         vscode.commands.registerCommand("magy.importCursorChat", () => controller.importCursor()),
@@ -38,7 +44,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.commands.registerCommand("magy.manageExtensions", () => controller.toggleExtensions()),
         vscode.commands.registerCommand("magy.showUsage", () => controller.toggleUsage()),
         vscode.commands.registerCommand("magy.moveView", async () => {
-            await vscode.commands.executeCommand("magy.chat.focus");
+            try {
+                await vscode.commands.executeCommand("magy.chat.focus");
+            } catch {
+                await vscode.commands.executeCommand("workbench.view.extension.magy");
+            }
             try {
                 await vscode.commands.executeCommand("workbench.action.moveFocusedView", "magy.chat");
             } catch {

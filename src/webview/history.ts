@@ -49,8 +49,9 @@ export function renderHistory(ctx: HistoryContext): void {
         headActions.className = "history-head-actions";
         const refreshBtn = document.createElement("button");
         refreshBtn.type = "button";
-        refreshBtn.className = "history-head-btn history-refresh-btn";
+        refreshBtn.className = "history-head-btn history-refresh-btn icon-only";
         refreshBtn.title = "刷新 AGY /resume 会话列表";
+        refreshBtn.setAttribute("aria-label", "刷新 AGY /resume 会话列表");
         refreshBtn.innerHTML = ICON_REFRESH;
         refreshBtn.addEventListener("click", () => {
             vscode.postMessage({ type: "refreshHistory" });
@@ -59,6 +60,7 @@ export function renderHistory(ctx: HistoryContext): void {
         exportBtn.type = "button";
         exportBtn.className = "history-head-btn";
         exportBtn.title = "导出当前对话";
+        exportBtn.setAttribute("aria-label", "导出当前对话");
         exportBtn.innerHTML = `${ICON_EXPORT}<span>导出</span>`;
         exportBtn.addEventListener("click", () => {
             vscode.postMessage({ type: "exportChat" });
@@ -67,6 +69,7 @@ export function renderHistory(ctx: HistoryContext): void {
         newBtn.type = "button";
         newBtn.className = "history-head-btn";
         newBtn.title = "新建对话";
+        newBtn.setAttribute("aria-label", "新建对话");
         newBtn.innerHTML = `${ICON_PLUS}<span>新建</span>`;
         newBtn.addEventListener("click", () => {
             setHistoryOpen(false);
@@ -121,7 +124,8 @@ export function renderHistory(ctx: HistoryContext): void {
         searchClear.type = "button";
         searchClear.className = "history-search-clear";
         searchClear.title = "清空搜索";
-        searchClear.textContent = "×";
+        searchClear.setAttribute("aria-label", "清空搜索");
+        searchClear.innerHTML = ICON_CLOSE;
         searchClear.hidden = !ui.historyQuery;
 
         searchInput.addEventListener("input", () => {

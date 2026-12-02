@@ -153,10 +153,11 @@
 .ext-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
 }
 
 .ext-group-title {
+  padding: 6px 0 4px;
   color: var(--muted);
   font-size: 10.5px;
   font-weight: 600;
@@ -201,25 +202,29 @@
   line-height: 1.4;
 }
 
-.ext-card {
-  padding: 7px 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--container-high);
+.ext-row {
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  background: transparent;
 }
 
-.ext-card.disabled {
+.ext-group-title + .ext-row {
+  border-top: 0;
+  padding-top: 4px;
+}
+
+.ext-row.disabled {
   opacity: 0.68;
 }
 
-.ext-card-top {
+.ext-row-top {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
 }
 
-.ext-card-info {
+.ext-row-info {
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -227,7 +232,7 @@
   min-width: 0;
 }
 
-.ext-card-title-row {
+.ext-row-title-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -235,7 +240,7 @@
   min-width: 0;
 }
 
-.ext-card-name {
+.ext-row-name {
   color: var(--ink);
   font-size: 12px;
   font-weight: 600;
@@ -246,7 +251,7 @@
 
 .ext-tag {
   padding: 0 5px;
-  border-radius: 3px;
+  border-radius: var(--radius);
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--ink);
   font-size: 9.5px;
@@ -265,7 +270,7 @@
   color: var(--warn);
 }
 
-.ext-card-sub {
+.ext-row-sub {
   color: var(--muted);
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: 10.5px;
@@ -274,7 +279,7 @@
   white-space: nowrap;
 }
 
-.ext-card-desc {
+.ext-row-desc {
   color: var(--muted);
   font-size: 11px;
   line-height: 1.4;
@@ -284,7 +289,7 @@
   overflow: hidden;
 }
 
-.ext-card-controls {
+.ext-row-controls {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -299,7 +304,7 @@
   height: 22px;
   padding: 0 6px;
   border: 1px solid transparent;
-  border-radius: 3px;
+  border-radius: var(--radius);
   background: transparent;
   color: var(--muted);
   font-size: 10.5px;
@@ -392,7 +397,7 @@
   width: 100%;
   padding: 4px 8px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: var(--radius);
   outline: none;
   background: var(--canvas);
   color: var(--ink);
@@ -424,14 +429,14 @@
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: var(--radius);
   background: var(--canvas);
 }
 
 .ext-seg-btn {
   height: 20px;
   padding: 0 6px;
-  border-radius: 3px;
+  border-radius: var(--radius);
   color: var(--muted);
   font-size: 10.5px;
   line-height: 20px;
