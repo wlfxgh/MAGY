@@ -2,7 +2,7 @@
   "name": "magy",
   "displayName": "MAGY - Antigravity (反重力) AI",
   "description": "在 VS Code 和 Cursor 侧边栏中使用 Antigravity（反重力 / agy）AI 编程助手，支持代码上下文引用、交互式问答、用量统计与 Cursor 对话导入。",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "publisher": "wlfxgh",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -195,7 +195,12 @@
         "magy.proxy": {
           "type": "string",
           "default": "",
-          "markdownDescription": "HTTP 代理地址（例如 `http://127.0.0.1:7890`），用于认证与代理进程；留空时继承编辑器 `http.proxy` 及系统环境变量。"
+          "markdownDescription": "HTTP 代理地址（例如 `http://127.0.0.1:7890`），写入子进程的 `HTTP_PROXY` / `HTTPS_PROXY`。留空时继承编辑器 `http.proxy` 或系统 `HTTP(S)_PROXY`。需与 `magy.socksProxy` 一并配置，本机代理需同时提供 HTTP 与 SOCKS5（可为同一主机端口）。"
+        },
+        "magy.socksProxy": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "SOCKS5 代理地址（例如 `socks5://127.0.0.1:7890`），写入子进程的 `ALL_PROXY`。Go `x/net/proxy` 只认该项，且 `http://` 会导致直连泄漏，故必须使用 `socks5://`（或 `socks` / `socks5h`）。留空时继承系统 `ALL_PROXY`；若仍为空则清除子进程中的 `ALL_PROXY`。"
         },
         "magy.noProxy": {
           "type": "string",

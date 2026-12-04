@@ -118,7 +118,7 @@ export function durationLabel(message: StoredMessage): string {
 }
 
 export function proxyDisplay(url?: string): string {
-    return String(url || "").replace(/^http:\/\//i, "");
+    return String(url || "").replace(/^(https?|socks5h?|socks4?):\/\//i, "");
 }
 
 export function formatTokenCount(n: number): string {

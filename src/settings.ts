@@ -2,7 +2,7 @@ import * as os from "node:os";
 import * as vscode from "vscode";
 import { DEFAULT_OUTPUT_DETAIL, normalizeOutputDetail } from "./chat/outputDetail";
 import type { OutputDetailLevel } from "./chat/types";
-import { normalizeProxy, resolveProxy } from "./util";
+import { normalizeProxy, normalizeSocksProxy, resolveProxy, resolveSocksProxy } from "./util";
 
 export { DEFAULT_OUTPUT_DETAIL, normalizeOutputDetail };
 
@@ -20,6 +20,7 @@ export function normalizeFontSize(value: unknown): number {
 
 export interface AgySettings {
     proxy: string;
+    socksProxy: string;
     noProxy: string;
     binaryPath: string;
     sandbox: boolean;
@@ -31,11 +32,14 @@ export interface AgySettings {
 }
 
 export function readSettings(): AgySettings {
-    const configured = normalizeProxy(readString("proxy"));
+    const configuredHttp = normalizeProxy(readString("proxy"));
+    const configuredSocks = normalizeSocksProxy(readString("socksProxy"));
     const editor = editorProxy();
+    const http = resolveProxy(configuredHttp || editor.proxy, process.env, readString("noProxy").trim() || editor.noProxy || "localhost,127.0.0.1,::1");
     return {
-        proxy: configured || editor.proxy,
-        noProxy: readString("noProxy").trim() || editor.noProxy || "localhost,127.0.0.1,::1",
+        proxy: http.proxy,
+        socksProxy: configuredSocks || resolveSocksProxy("", process.env),
+        noProxy: http.noProxy,
         binaryPath: readString("binaryPath").trim(),
         sandbox: readBoolean("sandbox", false),
         dangerouslySkipPermissions: readBoolean("dangerouslySkipPermissions", false),
@@ -48,13 +52,22 @@ export function readSettings(): AgySettings {
 
 export function agentEnv(settings: AgySettings, apiKey?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
-    const network = resolveProxy(settings.proxy, process.env, settings.noProxy);
-    if (network.proxy) {
-        for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
-            env[key] = network.proxy;
+    if (settings.proxy) {
+        for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]) {
+            env[key] = settings.proxy;
         }
-        env.NO_PROXY = network.noProxy;
-        env.no_proxy = network.noProxy;
+    }
+    if (settings.socksProxy) {
+        // Go x/net/proxy only reads ALL_PROXY; http:// there falls back to a direct dial.
+        env.ALL_PROXY = settings.socksProxy;
+        env.all_proxy = settings.socksProxy;
+    } else {
+        delete env.ALL_PROXY;
+        delete env.all_proxy;
+    }
+    if (settings.proxy || settings.socksProxy) {
+        env.NO_PROXY = settings.noProxy;
+        env.no_proxy = settings.noProxy;
     }
     if (apiKey) {
         env.GEMINI_API_KEY = apiKey;

@@ -19,6 +19,8 @@ export function currentSettings(ui: UiState): SettingsView {
     return {
         proxy: String(s?.proxy ?? ""),
         effectiveProxy: String(s?.effectiveProxy ?? ui.state.proxyUrl ?? ""),
+        socksProxy: String(s?.socksProxy ?? ""),
+        effectiveSocksProxy: String(s?.effectiveSocksProxy ?? ""),
         noProxy: String(s?.noProxy ?? "localhost,127.0.0.1,::1"),
         dangerouslySkipPermissions: Boolean(s?.dangerouslySkipPermissions),
         sandbox: Boolean(s?.sandbox),
@@ -34,12 +36,22 @@ export function applyTypography(ui: UiState): void {
     document.documentElement.style.setProperty("--magy-font-size", `${size}px`);
 }
 
-function normalizeProxyInput(value: string): string {
+function normalizeProxyInput(value: string, defaultScheme: "http" | "socks5"): string {
     const trimmed = value.trim();
     if (!trimmed) {
         return "";
     }
-    return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+        if (defaultScheme === "socks5") {
+            const scheme = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase() || "";
+            if (scheme === "socks" || scheme === "socks4" || scheme === "socks5" || scheme === "socks5h") {
+                return trimmed;
+            }
+            return trimmed.replace(/^[a-z][a-z0-9+.-]*:/i, "socks5:");
+        }
+        return trimmed;
+    }
+    return `${defaultScheme}://${trimmed}`;
 }
 
 function markPendingField(el: HTMLInputElement, displayValue: string): void {
@@ -67,17 +79,28 @@ function attachDraftHandlers(el: HTMLInputElement): void {
 
 function syncProxyHint(settingsEl: HTMLElement, cfg: SettingsView): void {
     const proxyHint = settingsEl.querySelector<HTMLElement>('[data-hint="proxy"]');
-    if (!proxyHint) {
-        return;
+    if (proxyHint) {
+        const effective = proxyDisplay(cfg.effectiveProxy);
+        const explicit = proxyDisplay(cfg.proxy);
+        if (explicit) {
+            proxyHint.textContent = `当前已指定：${explicit}`;
+        } else if (effective) {
+            proxyHint.textContent = `当前自动继承：${effective}`;
+        } else {
+            proxyHint.textContent = "当前未启用 HTTP 代理";
+        }
     }
-    const effective = proxyDisplay(cfg.effectiveProxy);
-    const explicit = proxyDisplay(cfg.proxy);
-    if (explicit) {
-        proxyHint.textContent = `当前已指定：${explicit}`;
-    } else if (effective) {
-        proxyHint.textContent = `当前自动继承编辑器代理：${effective}`;
-    } else {
-        proxyHint.textContent = "当前未启用代理";
+    const socksHint = settingsEl.querySelector<HTMLElement>('[data-hint="socksProxy"]');
+    if (socksHint) {
+        const effective = proxyDisplay(cfg.effectiveSocksProxy);
+        const explicit = proxyDisplay(cfg.socksProxy);
+        if (explicit) {
+            socksHint.textContent = `当前已指定：${explicit}`;
+        } else if (effective) {
+            socksHint.textContent = `当前自动继承 ALL_PROXY：${effective}`;
+        } else {
+            socksHint.textContent = "当前未启用 SOCKS5；agy 部分拨号可能直连泄漏";
+        }
     }
 }
 
@@ -350,61 +373,88 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         netTitle.className = "settings-group-title";
         netTitle.textContent = "网络与代理";
 
-        const proxyField = document.createElement("div");
-        proxyField.className = "settings-field";
-        const proxyLabel = document.createElement("label");
-        proxyLabel.textContent = "HTTP 代理";
-        const proxyRow = document.createElement("div");
-        proxyRow.className = "settings-input-row";
-        const proxyInput = document.createElement("input");
-        proxyInput.type = "text";
-        proxyInput.dataset.field = "proxy";
-        proxyInput.spellcheck = false;
-        proxyInput.autocomplete = "off";
-        proxyInput.placeholder = "http://127.0.0.1:7890（留空继承编辑器）";
-        attachDraftHandlers(proxyInput);
-        const proxyClear = document.createElement("button");
-        proxyClear.type = "button";
-        proxyClear.className = "settings-mini-btn ghost";
-        proxyClear.textContent = "清空";
-        const proxySave = document.createElement("button");
-        proxySave.type = "button";
-        proxySave.className = "settings-mini-btn primary";
-        proxySave.textContent = "应用";
-
-        const commitProxy = (value: string): void => {
-            const normalized = normalizeProxyInput(value);
-            const display = proxyDisplay(normalized);
-            proxyInput.value = display;
-            markPendingField(proxyInput, display);
-            const prev = currentSettings(ui);
-            const nextSettings: SettingsView = {
-                ...prev,
-                proxy: normalized,
-                effectiveProxy: normalized || (prev.proxy ? "" : prev.effectiveProxy),
+        const makeProxyField = (
+            field: "proxy" | "socksProxy",
+            labelText: string,
+            placeholder: string,
+            defaultScheme: "http" | "socks5",
+            hintKey: "proxy" | "socksProxy",
+            savedLabel: string,
+        ): HTMLDivElement => {
+            const fieldEl = document.createElement("div");
+            fieldEl.className = "settings-field";
+            const label = document.createElement("label");
+            label.textContent = labelText;
+            const row = document.createElement("div");
+            row.className = "settings-input-row";
+            const input = document.createElement("input");
+            input.type = "text";
+            input.dataset.field = field;
+            input.spellcheck = false;
+            input.autocomplete = "off";
+            input.placeholder = placeholder;
+            attachDraftHandlers(input);
+            const clear = document.createElement("button");
+            clear.type = "button";
+            clear.className = "settings-mini-btn ghost";
+            clear.textContent = "清空";
+            const save = document.createElement("button");
+            save.type = "button";
+            save.className = "settings-mini-btn primary";
+            save.textContent = "应用";
+            const commit = (value: string): void => {
+                const normalized = normalizeProxyInput(value, defaultScheme);
+                const display = proxyDisplay(normalized);
+                input.value = display;
+                markPendingField(input, display);
+                const prev = currentSettings(ui);
+                const nextSettings: SettingsView = {
+                    ...prev,
+                    [field]: normalized,
+                    ...(field === "proxy"
+                        ? { effectiveProxy: normalized || (prev.proxy ? "" : prev.effectiveProxy) }
+                        : { effectiveSocksProxy: normalized || (prev.socksProxy ? "" : prev.effectiveSocksProxy) }),
+                };
+                ui.state.settings = nextSettings;
+                syncProxyHint(settingsEl, nextSettings);
+                vscode.postMessage({ type: "updateSettings", patch: { [field]: normalized } });
+                flashSettingsSaved(ui, settingsEl, normalized ? savedLabel : `已清空${labelText}`);
             };
-            ui.state.settings = nextSettings;
-            syncProxyHint(settingsEl, nextSettings);
-            vscode.postMessage({ type: "updateSettings", patch: { proxy: normalized } });
-            flashSettingsSaved(ui, settingsEl, normalized ? "代理已更新" : "已清空代理");
+            save.addEventListener("click", () => commit(input.value));
+            clear.addEventListener("click", () => commit(""));
+            input.addEventListener("keydown", (event) => {
+                if (event.isComposing || event.keyCode === 229) {
+                    return;
+                }
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    commit(input.value);
+                }
+            });
+            row.append(input, clear, save);
+            const note = document.createElement("div");
+            note.className = "settings-hint";
+            note.dataset.hint = hintKey;
+            fieldEl.append(label, row, note);
+            return fieldEl;
         };
-        proxySave.addEventListener("click", () => commitProxy(proxyInput.value));
-        proxyClear.addEventListener("click", () => commitProxy(""));
-        proxyInput.addEventListener("keydown", (event) => {
-            if (event.isComposing || event.keyCode === 229) {
-                return;
-            }
-            if (event.key === "Enter") {
-                event.preventDefault();
-                commitProxy(proxyInput.value);
-            }
-        });
-        proxyRow.append(proxyInput, proxyClear, proxySave);
 
-        const proxyNote = document.createElement("div");
-        proxyNote.className = "settings-hint";
-        proxyNote.dataset.hint = "proxy";
-        proxyField.append(proxyLabel, proxyRow, proxyNote);
+        const proxyField = makeProxyField(
+            "proxy",
+            "HTTP 代理",
+            "http://127.0.0.1:7890（留空继承编辑器）",
+            "http",
+            "proxy",
+            "HTTP 代理已更新",
+        );
+        const socksField = makeProxyField(
+            "socksProxy",
+            "SOCKS5 代理",
+            "socks5://127.0.0.1:7890（留空继承 ALL_PROXY）",
+            "socks5",
+            "socksProxy",
+            "SOCKS5 代理已更新",
+        );
 
         const noProxyField = document.createElement("div");
         noProxyField.className = "settings-field";
@@ -444,7 +494,11 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         noProxyRow.append(noProxyInput, noProxySave);
         noProxyField.append(noProxyLabel, noProxyRow);
 
-        netGroup.append(netTitle, proxyField, noProxyField);
+        const netReq = document.createElement("div");
+        netReq.className = "settings-hint";
+        netReq.textContent = "agy 需要 HTTP 与 SOCKS5 同时可用（常见为同一主机端口的混合代理）；只配 HTTP 时部分 Go 拨号会直连泄漏。";
+
+        netGroup.append(netTitle, proxyField, socksField, noProxyField, netReq);
 
         const permGroup = document.createElement("div");
         permGroup.className = "settings-group";
@@ -653,6 +707,7 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
         el.value = String(value);
     };
     setFieldValue("proxy", proxyDisplay(cfg.proxy));
+    setFieldValue("socksProxy", proxyDisplay(cfg.socksProxy));
     setFieldValue("noProxy", cfg.noProxy);
     setFieldValue("dangerouslySkipPermissions", cfg.dangerouslySkipPermissions);
     setFieldValue("sandbox", cfg.sandbox);
@@ -691,8 +746,10 @@ export function renderSettings(ctx: SettingsContext, resetInputs: boolean): void
     }
 
     const proxyEl = settingsEl.querySelector<HTMLInputElement>('input[data-field="proxy"]');
+    const socksEl = settingsEl.querySelector<HTMLInputElement>('input[data-field="socksProxy"]');
     const proxyPending = Boolean(proxyEl && Number(proxyEl.dataset.pendingUntil || "0") > Date.now());
-    if (resetInputs || !proxyPending) {
+    const socksPending = Boolean(socksEl && Number(socksEl.dataset.pendingUntil || "0") > Date.now());
+    if (resetInputs || (!proxyPending && !socksPending)) {
         syncProxyHint(settingsEl, cfg);
     }
 

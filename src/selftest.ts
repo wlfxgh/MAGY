@@ -62,7 +62,7 @@ import { assertReadOnlySql, discoverCursorConversations, loadCursorConversation 
 import { CursorScanner } from "./cursor/scanner";
 import { buildContinuation, captureContinuation, DEFAULT_CONTINUATION_BUDGET, cleanUserText, messagesFromComposer, parseTranscript, titleFrom } from "./cursor/parse";
 import { cursorProjectKey, pathsEqual } from "./cursor/paths";
-import { bypassesProxy, countDiffLines, normalizeProxy, resolveProxy } from "./util";
+import { bypassesProxy, countDiffLines, normalizeProxy, normalizeSocksProxy, resolveProxy, resolveSocksProxy } from "./util";
 
 test("cursor project key matches the local folder encoding", () => {
     assert.equal(cursorProjectKey("c:\\workspace\\demo-project"), "c-workspace-demo-project");
@@ -82,6 +82,15 @@ test("configured proxy covers downloads and ignores a different environment prox
     assert.equal(resolveProxy("", { HTTPS_PROXY: "http://env.example:1" }, "localhost").proxy, "http://env.example:1");
     assert.equal(bypassesProxy("127.0.0.1", resolved.noProxy), true);
     assert.equal(bypassesProxy("storage.googleapis.com", resolved.noProxy), false);
+});
+
+test("http and socks proxies are normalized and resolved separately", () => {
+    assert.equal(normalizeSocksProxy("127.0.0.1:10000"), "socks5://127.0.0.1:10000");
+    assert.equal(normalizeSocksProxy("http://127.0.0.1:10000"), "socks5://127.0.0.1:10000");
+    assert.equal(normalizeSocksProxy("socks5h://127.0.0.1:10000"), "socks5h://127.0.0.1:10000");
+    assert.equal(resolveSocksProxy("127.0.0.1:10000", { ALL_PROXY: "socks5://env:1" }), "socks5://127.0.0.1:10000");
+    assert.equal(resolveSocksProxy("", { ALL_PROXY: "socks5://env:1" }), "socks5://env:1");
+    assert.equal(resolveProxy("", { HTTPS_PROXY: "http://env.example:1", ALL_PROXY: "socks5://env:1" }, "localhost").proxy, "http://env.example:1");
 });
 
 test("cursor import rejects statements that would write", () => {

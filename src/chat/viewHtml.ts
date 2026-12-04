@@ -80,8 +80,8 @@ export function renderChatHtml(webview: vscode.Webview, extensionUri: vscode.Uri
 <header class="bar">
   <div class="bar-top">
     <div class="bar-top-actions">
-      <button id="history" class="tool" type="button" title="历史对话" aria-label="历史对话" aria-pressed="false">${UI_ICON.history}<span class="tool-label">历史</span></button>
       <button id="create" class="tool tool-primary" type="button" title="新对话" aria-label="新对话">${UI_ICON.plus}<span class="tool-label">新建</span></button>
+      <button id="history" class="tool" type="button" title="历史对话" aria-label="历史对话" aria-pressed="false">${UI_ICON.history}<span class="tool-label">历史</span></button>
       <details id="command-menu" class="command-menu">
         <summary class="tool" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${UI_ICON.more}<span class="tool-label">更多</span></summary>
         <div class="command-menu-popover" role="menu" aria-label="更多操作">

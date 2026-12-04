@@ -12,7 +12,7 @@ export function clip(text: string, max: number): string {
     return `${text.slice(0, max)}\n…（已截断）`;
 }
 
-export function normalizeProxy(value: string): string {
+export function normalizeProxy(value: string, defaultScheme = "http"): string {
     const trimmed = value.trim();
     if (!trimmed) {
         return "";
@@ -20,17 +20,34 @@ export function normalizeProxy(value: string): string {
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
         return trimmed;
     }
-    return `http://${trimmed}`;
+    return `${defaultScheme}://${trimmed}`;
+}
+
+/** ALL_PROXY must be socks*; http(s):// there makes Go x/net/proxy dial direct. */
+export function normalizeSocksProxy(value: string): string {
+    const normalized = normalizeProxy(value, "socks5");
+    if (!normalized) {
+        return "";
+    }
+    const scheme = normalized.match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase() || "socks5";
+    if (scheme === "socks" || scheme === "socks4" || scheme === "socks5" || scheme === "socks5h") {
+        return normalized;
+    }
+    return normalized.replace(/^[a-z][a-z0-9+.-]*:/i, "socks5:");
 }
 
 export function resolveProxy(configured: string, env: NodeJS.ProcessEnv, configuredNoProxy: string): { proxy: string; noProxy: string } {
     const explicit = normalizeProxy(configured);
-    const inherited = normalizeProxy(env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy || env.HTTP_PROXY || env.http_proxy || "");
+    const inherited = normalizeProxy(env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || "");
     const proxy = explicit || inherited;
     const noProxy = explicit
         ? (configuredNoProxy.trim() || "localhost,127.0.0.1,::1")
         : (env.NO_PROXY || env.no_proxy || configuredNoProxy || "localhost,127.0.0.1,::1");
     return { proxy, noProxy };
+}
+
+export function resolveSocksProxy(configured: string, env: NodeJS.ProcessEnv): string {
+    return normalizeSocksProxy(configured) || normalizeSocksProxy(env.ALL_PROXY || env.all_proxy || "");
 }
 
 export function bypassesProxy(hostname: string, noProxy: string): boolean {
@@ -82,10 +99,10 @@ export function withNetworkHint(error: unknown): string {
         const lead = /dial tcp/i.test(message)
             ? "登录失败：当前请求未经过代理。"
             : "登录失败：无法连接到 Google。";
-        return `${lead}可在设置中配置 HTTP 代理，或留空以继承编辑器 http.proxy。\n${message}`;
+        return `${lead}可在设置中同时配置 HTTP 代理与 SOCKS5 代理，或留空以继承编辑器 / 系统代理。\n${message}`;
     }
     if (/ENOTFOUND|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|代理|timeout|timed out|network|ENETUNREACH|证书|certificate/i.test(message)) {
-        return `${message}。如受网络限制，可在设置中配置 HTTP 代理（留空时继承编辑器 http.proxy）。`;
+        return `${message}。如受网络限制，可在设置中同时配置 HTTP 代理与 SOCKS5 代理（留空时分别继承编辑器 http.proxy 与系统 ALL_PROXY）。`;
     }
     return message;
 }

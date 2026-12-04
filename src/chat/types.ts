@@ -332,6 +332,8 @@ export type OutputDetailLevel = "concise" | "standard" | "detailed" | "verbose";
 export interface SettingsView {
     proxy: string;
     effectiveProxy: string;
+    socksProxy: string;
+    effectiveSocksProxy: string;
     noProxy: string;
     dangerouslySkipPermissions: boolean;
     sandbox: boolean;
@@ -374,6 +376,7 @@ export interface ViewState {
 
 export interface SettingsPatch {
     proxy?: string;
+    socksProxy?: string;
     noProxy?: string;
     dangerouslySkipPermissions?: boolean;
     sandbox?: boolean;

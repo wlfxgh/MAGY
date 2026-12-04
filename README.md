@@ -17,7 +17,7 @@
 
 1. 在系统中安装 Antigravity CLI，确保终端可执行 `agy`（也可稍后在设置中通过 `magy.binaryPath` 指定路径）。
 2. 安装扩展，在活动栏打开 **MAGY**（可通过视图标题栏「移动视图位置」移至右侧辅助侧边栏）。
-3. 点击 **Log in with Google** 完成授权，或在顶栏「更多 -> 设置」中配置 Gemini API Key 与代理。
+3. 点击 **Log in with Google** 完成授权，或在顶栏「更多 -> 设置」中配置 Gemini API Key 与代理（见下方「代理要求」）。
 4. 在底部输入框输入任务并按 `Enter` 发送。
 
 ## 常用操作
@@ -25,17 +25,42 @@
 - **添加代码选区**：选中代码后按 `Ctrl+Alt+L`（macOS 为 `Cmd+Alt+L`），或在编辑器右键选择「添加到 MAGY 对话」。
 - **添加文件、目录与图片**：右键文件或目录选择「将路径添加到 MAGY 对话」，或直接拖拽到输入框；图片支持 `Ctrl+V` 粘贴截图或点击输入栏图片按钮选择。
 - **发送前预览上下文**：点击输入栏眼睛图标，核对内联选区、文件与目录路径、图片及附带历史，并可直接移除附件。
-- **切换历史与新建对话**：点击顶栏「历史」搜索、切换或删除本机 AGY 会话，点击「新建」开启新对话。
+- **新建与切换历史**：点击顶栏「新建」开启新对话；点击「历史」搜索、切换或删除本机 AGY 会话。
 - **交接、导入与导出**：打开顶栏「更多」菜单，可选择「交接到新会话」、「引入 Cursor 对话」或「导出当前对话」（历史面板同样支持导出）。
 - **管理 MCP 与 Skills**：打开顶栏「更多 -> MCP 与 Skills」、发送 `/mcp` 或 `/skills`，或在命令面板执行 `MAGY: 管理 MCP 与 Skills`。
 - **查看用量与压缩上下文**：打开顶栏「更多 -> 用量与 Token」、点击底部状态栏右侧用量指示器，或发送 `/usage`；上下文较长时可在提醒卡片或用量面板一键发送 `/compact`。
 - **调整偏好与检测 CLI**：打开顶栏「更多 -> 设置」调整字体大小、输出详细程度、代理、沙盒、跳过权限确认与账号状态；也可在命令面板执行 `MAGY: 检测系统 Antigravity CLI`。
 
+## 代理要求
+
+`agy` 同时依赖两类代理环境变量，缺一可能直连外网：
+
+| 环境变量 | 协议 | 说明 |
+| --- | --- | --- |
+| `HTTP_PROXY` / `HTTPS_PROXY` | `http://` | Go `net/http` 使用 |
+| `ALL_PROXY` | `socks5://`（或 `socks` / `socks5h`） | Go `golang.org/x/net/proxy` 使用；若写成 `http://` 会回退为直连，造成代理泄漏 |
+
+因此 MAGY 将代理拆成两项独立配置，并分别注入上述变量。本机代理需**同时提供 HTTP 与 SOCKS5**（Clash / V2Ray 等常见「混合端口」可在同一 `主机:端口` 上同时接受两者）。示例：
+
+```json
+{
+  "magy.proxy": "http://127.0.0.1:10000",
+  "magy.socksProxy": "socks5://127.0.0.1:10000",
+  "magy.noProxy": "localhost,127.0.0.1,::1"
+}
+```
+
+留空时的继承规则：
+
+- `magy.proxy` → 编辑器 `http.proxy`，再回退系统 `HTTP_PROXY` / `HTTPS_PROXY`
+- `magy.socksProxy` → 系统 `ALL_PROXY`；若仍为空，子进程会清除 `ALL_PROXY`，避免继承到错误的 `http://` 值
+
 ## 配置项
 
 | 设置项 | 说明 |
 | --- | --- |
-| `magy.proxy` | HTTP 代理地址（如 `http://127.0.0.1:7890`），作用于认证与代理进程；留空时继承编辑器 `http.proxy` 与系统环境变量 |
+| `magy.proxy` | HTTP 代理地址（如 `http://127.0.0.1:7890`），写入 `HTTP_PROXY` / `HTTPS_PROXY`；留空继承编辑器或系统 HTTP 代理 |
+| `magy.socksProxy` | SOCKS5 代理地址（如 `socks5://127.0.0.1:7890`），写入 `ALL_PROXY`；留空继承系统 `ALL_PROXY` |
 | `magy.noProxy` | 不走代理的主机列表，默认 `localhost,127.0.0.1,::1` |
 | `magy.binaryPath` | 自定义系统 `agy` 可执行文件路径；留空时自动从系统 `PATH` 与常见安装目录探测 |
 | `magy.sandbox` | 启动 `agy acp` 时附加 `--sandbox` 参数 |

@@ -12,7 +12,7 @@ import { fetchCreditsQuota, fetchUsageQuota } from "../agent/quota";
 import { AgyRuntime, createAbortError, isAbortError, type RuntimeInfo } from "../agent/runtime";
 import { captureContinuation, titleFrom } from "../cursor/parse";
 import { agentEnv, normalizeFontSize, normalizeOutputDetail, readSettings, workspaceCwd, workspacePaths, type AgySettings } from "../settings";
-import { asRecord, clip, errorMessage, normalizeProxy, redactProxy, resolveProxy, withNetworkHint } from "../util";
+import { asRecord, clip, errorMessage, normalizeProxy, normalizeSocksProxy, redactProxy, withNetworkHint } from "../util";
 import { CursorBridge, fromTranscript } from "./cursorBridge";
 import { formatChatAsJson, formatChatAsMarkdown, sanitizeExportFileName } from "./export";
 import { ExtensionBridge } from "./extensionHandlers";
@@ -500,6 +500,7 @@ export class ChatController implements vscode.Disposable {
             this.approvePendingPermissions();
         }
         const processChanged = prev.proxy !== this.settings.proxy
+            || prev.socksProxy !== this.settings.socksProxy
             || prev.noProxy !== this.settings.noProxy
             || prev.binaryPath !== this.settings.binaryPath
             || prev.sandbox !== this.settings.sandbox
@@ -595,6 +596,9 @@ export class ChatController implements vscode.Disposable {
         try {
             if (typeof patch.proxy === "string") {
                 await this.writeSetting("proxy", normalizeProxy(patch.proxy));
+            }
+            if (typeof patch.socksProxy === "string") {
+                await this.writeSetting("socksProxy", normalizeSocksProxy(patch.socksProxy));
             }
             if (typeof patch.noProxy === "string") {
                 await this.writeSetting("noProxy", patch.noProxy.trim() || "localhost,127.0.0.1,::1");
@@ -3152,16 +3156,20 @@ export class ChatController implements vscode.Disposable {
         return [this.runtimeLabel, skip, this.proxyLabel()].filter(Boolean).join(" · ");
     }
 
-    private network(): { proxy: string; noProxy: string } {
-        return resolveProxy(this.settings.proxy, process.env, this.settings.noProxy);
+    private network(): { proxy: string; socksProxy: string; noProxy: string } {
+        return {
+            proxy: this.settings.proxy,
+            socksProxy: this.settings.socksProxy,
+            noProxy: this.settings.noProxy,
+        };
     }
 
     private proxyLabel(): string {
-        const { proxy } = this.network();
-        if (!proxy) {
+        const { proxy, socksProxy } = this.network();
+        if (!proxy && !socksProxy) {
             return "";
         }
-        const short = redactProxy(proxy).replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/\/+$/, "");
+        const short = redactProxy(proxy || socksProxy).replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/\/+$/, "");
         return `代理 ${short}`;
     }
 
@@ -3189,6 +3197,7 @@ export class ChatController implements vscode.Disposable {
             : [];
         const cfg = vscode.workspace.getConfiguration("magy");
         const explicitProxy = normalizeProxy(String(cfg.get("proxy", "") ?? ""));
+        const explicitSocksProxy = normalizeSocksProxy(String(cfg.get("socksProxy", "") ?? ""));
         return {
             chats: this.sessions,
             activeId: chat?.acpSessionId || chat?.id || "",
@@ -3220,6 +3229,8 @@ export class ChatController implements vscode.Disposable {
             settings: {
                 proxy: explicitProxy,
                 effectiveProxy: this.network().proxy,
+                socksProxy: explicitSocksProxy,
+                effectiveSocksProxy: this.network().socksProxy,
                 noProxy: this.settings.noProxy,
                 dangerouslySkipPermissions: this.settings.dangerouslySkipPermissions,
                 sandbox: this.settings.sandbox,

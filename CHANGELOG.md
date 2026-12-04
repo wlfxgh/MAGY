@@ -1,5 +1,10 @@
 # Change Log
 
+## 0.4.4
+
+- 代理配置拆分为 `magy.proxy`（HTTP → `HTTP_PROXY` / `HTTPS_PROXY`）与 `magy.socksProxy`（SOCKS5 → `ALL_PROXY`），避免 Go `x/net/proxy` 在 `ALL_PROXY=http://` 时直连泄漏；设置面板与 README 同步说明本机需同时提供 HTTP 与 SOCKS5。
+- 顶栏按钮顺序调整为「新建 / 历史」。
+
 ## 0.4.3
 
 - 移除侧栏顶栏多余的品牌标识与标题区块，保留左侧「历史 / 新建」与右侧「更多」菜单的紧凑工具栏。
